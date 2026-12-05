@@ -13,14 +13,14 @@
 
 [Setup]
 AppId={{A3F5D9C2-7B41-4E8A-9C6D-2F1E8B7A5D30}
-AppName=多维表格同步助手
+AppName=多维表格同步助手 by 春风予LU
 AppVersion={#MyAppVersion}
 AppPublisher=soolecho
 AppPublisherURL=https://github.com/soolecho/wps-bitable-sync
 AppSupportURL=https://github.com/soolecho/wps-bitable-sync
 AppUpdatesURL=https://github.com/soolecho/wps-bitable-sync/releases
 DefaultDirName={autopf}\WpsBitableSync
-DefaultGroupName=多维表格同步助手
+DefaultGroupName=多维表格同步助手 by 春风予LU
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -43,11 +43,11 @@ Name: "autostart"; Description: "开机自动启动（登录后最小化到托�
 Source: "{#DistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\多维表格同步助手"; Filename: "{app}\WpsBitableSync.exe"
-Name: "{autodesktop}\多维表格同步助手"; Filename: "{app}\WpsBitableSync.exe"; Tasks: desktopicon
+Name: "{autoprograms}\多维表格同步助手 by 春风予LU"; Filename: "{app}\WpsBitableSync.exe"
+Name: "{autodesktop}\多维表格同步助手 by 春风予LU"; Filename: "{app}\WpsBitableSync.exe"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "WpsBitableSync"; ValueData: """{app}\WpsBitableSync.exe"" --tray"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\WpsBitableSync.exe"; Description: "启动多维表格同步助手"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\WpsBitableSync.exe"; Description: "启动多维表格同步助手 by 春风予LU"; Flags: nowait postinstall skipifsilent

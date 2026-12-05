@@ -75,7 +75,7 @@ jobs:
           files: released/*.exe
           generate_release_notes: true
           body: |
-            ## 多维表格同步助手 v${{ steps.ver.outputs.version }}
+            ## 多维表格同步助手 by 春风予LU v${{ steps.ver.outputs.version }}
 
             下载下方附件 `WpsBitableSync-Setup-${{ steps.ver.outputs.version }}.exe` 安装。
 

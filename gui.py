@@ -81,7 +81,7 @@ CONFIG_FILE = BASE_DIR / "config.json"
 PROFILE_DIR = BASE_DIR / "configs"
 DEFAULT_PROFILE = "默认"
 
-APP_NAME = "多维表格同步助手"
+APP_NAME = "多维表格同步助手 by 春风予LU"
 SERVER_NAME = "WpsBitableSync.Activate"
 
 # --------------------------------------------------------------------------- #
