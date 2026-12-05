@@ -81,6 +81,6 @@ jobs:
 
             ### 国内镜像下载（第三方加速，失效请用本页附件）
 
-            - https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v${{ steps.ver.outputs.version }}/WpsBitableSync-Setup-${{ steps.ver.outputs.version }}.exe
             - https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v${{ steps.ver.outputs.version }}/WpsBitableSync-Setup-${{ steps.ver.outputs.version }}.exe
+            - https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v${{ steps.ver.outputs.version }}/WpsBitableSync-Setup-${{ steps.ver.outputs.version }}.exe
             - https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v${{ steps.ver.outputs.version }}/WpsBitableSync-Setup-${{ steps.ver.outputs.version }}.exe
