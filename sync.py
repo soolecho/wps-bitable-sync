@@ -110,6 +110,7 @@ def fetch_records(cfg: Config) -> tuple[list, list[str]]:
     records: list = []
     field_order: list[str] = []
     offset = None
+    seen_page_starts: set[str] = set()
 
     while True:
         argv: dict[str, Any] = {
@@ -135,6 +136,21 @@ def fetch_records(cfg: Config) -> tuple[list, list[str]]:
 
         if not isinstance(page, list):
             raise SystemExit("源脚本返回的 records 不是数组")
+
+        if page:
+            first = page[0]
+            first_id = (
+                str(first.get("id"))
+                if isinstance(first, dict) and first.get("id") is not None
+                else ""
+            )
+            if first_id:
+                if offset and first_id in seen_page_starts:
+                    logging.warning(
+                        "源脚本分页未生效，返回了重复页；请更新 airscript/source_export.js 后重试"
+                    )
+                    break
+                seen_page_starts.add(first_id)
 
         records.extend(page)
         logging.info("已读取 %d 条记录", len(records))

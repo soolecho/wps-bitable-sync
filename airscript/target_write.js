@@ -1,8 +1,8 @@
 /**
  * 粘到「目标 WPS 智能表格」的 AirScript 编辑器里，保存后生成脚本令牌、复制 webhook 链接。
  *
- * 写法要点（来自 soolecho/wps_airscript2.0_online_tool 的验证）：
- *   1. 顶层直接执行，脚本最后一个表达式就是返回值；
+ * 写法要点：
+ *   1. 顶层直接执行，末尾用 return 返回结果；
  *   2. 批量写入用 Range.Value2 = 二维数组，比逐格赋值快很多；
  *   3. WPS 会把 Context 里的 sheet_name 改名成 active_sheet，所以读 argv.thisSheetName。
  *
@@ -223,7 +223,7 @@ if (typeof Context !== "undefined" && Context.argv) {
   }
 }
 
-[output];
+return output;
 
 function readColumns(sheet, headerRow) {
   var firstCol = 1;

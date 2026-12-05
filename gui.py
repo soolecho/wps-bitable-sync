@@ -634,8 +634,11 @@ class MainWindow(QMainWindow):
         self.dst_start_cell.setPlaceholderText("A1")
         self.dst_clear = QCheckBox("写入前清空旧数据")
         self.dst_chunk_rows = QSpinBox()
-        self.dst_chunk_rows.setRange(10, 500)
-        self.dst_chunk_rows.setSingleStep(10)
+        self.dst_chunk_rows.setRange(10, 5000)
+        self.dst_chunk_rows.setSingleStep(100)
+        self.dst_chunk_rows.setToolTip(
+            "每次请求写入的行数，建议 500~2000；过大可能触发接口超时"
+        )
         self.dst_fill_columns = QLineEdit()
         self.dst_fill_columns.setPlaceholderText(
             "如 F 或 F,G；留空则不填充（公式列不参与数据写入）"
@@ -1225,18 +1228,76 @@ class MainWindow(QMainWindow):
         logging.error("读取数据表失败：%s", message)
         QMessageBox.warning(self, "读取失败", message)
 
+    @staticmethod
+    def _payload_preview(payload: Any, limit: int = 300) -> str:
+        try:
+            text = json.dumps(payload, ensure_ascii=False)
+        except (TypeError, ValueError):
+            text = repr(payload)
+        return text if len(text) <= limit else text[:limit] + "…"
+
+    @staticmethod
+    def _extract_sheets(payload: Any) -> list:
+        if isinstance(payload, list):
+            return payload
+        if not isinstance(payload, dict):
+            return []
+        for key in ("sheets", "data", "result", "list"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return value
+            if isinstance(value, dict):
+                for nested in ("sheets", "data", "result", "list"):
+                    if isinstance(value.get(nested), list):
+                        return value[nested]
+        return []
+
     def _on_sheets_loaded(self, payload: Any) -> None:
         self._reset_read_button()
-        sheets = payload.get("sheets") if isinstance(payload, dict) else payload
-        if not isinstance(sheets, list):
-            sheets = []
-        sheets = [
-            sheet
-            for sheet in sheets
-            if isinstance(sheet, dict) and sheet.get("id") is not None
-        ]
-        if not sheets:
-            message = "脚本没有返回数据表，请确认 Webhook 指向多维表格导出脚本"
+        preview = self._payload_preview(payload)
+
+        if isinstance(payload, dict) and payload.get("success") is False:
+            message = str(
+                payload.get("error") or payload.get("message") or "源脚本执行失败"
+            )
+            logging.warning("读取数据表失败：%s（返回：%s）", message, preview)
+            QMessageBox.warning(self, "读取失败", message)
+            return
+
+        sheets = self._extract_sheets(payload)
+        normalized = []
+        for sheet in sheets:
+            if not isinstance(sheet, dict):
+                continue
+            sheet_id = sheet.get("id")
+            if sheet_id in (None, ""):
+                sheet_id = (
+                    sheet.get("sheetId")
+                    or sheet.get("sheet_id")
+                    or sheet.get("SheetId")
+                )
+            if sheet_id in (None, ""):
+                continue
+            name = (
+                sheet.get("name")
+                or sheet.get("title")
+                or sheet.get("sheetName")
+                or str(sheet_id)
+            )
+            fields = [
+                str(field).strip()
+                for field in (sheet.get("fields") or [])
+                if str(field).strip()
+            ]
+            normalized.append((str(sheet_id), str(name), fields))
+
+        if not normalized:
+            message = (
+                "脚本没有返回数据表。请确认：\n"
+                "1. Webhook 指向源多维表格的读取脚本；\n"
+                "2. 脚本已粘贴最新版并保存；\n"
+                f"3. 脚本实际返回：{preview}"
+            )
             logging.warning(message)
             QMessageBox.warning(self, "没有数据表", message)
             return
@@ -1245,22 +1306,15 @@ class MainWindow(QMainWindow):
         self.sheets_cache = {}
         self.sheet_combo.blockSignals(True)
         self.sheet_combo.clear()
-        for sheet in sheets:
-            sheet_id = str(sheet.get("id"))
-            name = str(sheet.get("name") or sheet_id)
-            fields = [
-                str(field).strip()
-                for field in (sheet.get("fields") or [])
-                if str(field).strip()
-            ]
+        for sheet_id, name, fields in normalized:
             self.sheets_cache[sheet_id] = fields
             self.sheet_combo.addItem(f"{name}（SheetId={sheet_id}）", sheet_id)
         self.sheet_combo.blockSignals(False)
 
         index = self.sheet_combo.findData(previous)
         self.sheet_combo.setCurrentIndex(index if index >= 0 else 0)
-        self.statusBar().showMessage(f"读取到 {len(sheets)} 个数据表", 4000)
-        logging.info("读取到 %d 个数据表", len(sheets))
+        self.statusBar().showMessage(f"读取到 {len(normalized)} 个数据表", 4000)
+        logging.info("读取到 %d 个数据表", len(normalized))
         self._refresh_mapping(force=True)
 
     # ---------------- 读取目标表头 ----------------
