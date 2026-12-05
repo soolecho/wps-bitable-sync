@@ -71,15 +71,25 @@ pip install -r requirements.txt
 python gui.py
 ```
 
-## 打包
+## 打包（GitHub Actions）
 
-需要 Python 3.12+、Nuitka、Inno Setup 6：
+打包在 GitHub Actions 中自动完成，本地无需安装 Nuitka / Inno Setup。
 
-```powershell
-powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+推送 `v*` 标签即自动构建安装包并发布 Release：
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
 ```
 
-安装包输出到 `released/`。
+也可以在 GitHub 仓库的 Actions 页面手动运行 `Build Windows Installer`（workflow_dispatch），生成的安装包在 Actions 的 Artifacts 中下载。
+
+工作流会：
+
+1. 安装 Python 依赖与 Nuitka；
+2. 安装 Inno Setup 6；
+3. 运行 `packaging/build.ps1` 生成安装包；
+4. 上传产物，并在打标签时创建 GitHub Release。
 
 ## 安全说明
 
