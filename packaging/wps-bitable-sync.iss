@@ -35,9 +35,6 @@ WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 
-[Languages]
-Name: "chs"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
-
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："
 Name: "autostart"; Description: "开机自动启动（登录后最小化到托盘）"; GroupDescription: "附加任务："; Flags: unchecked
