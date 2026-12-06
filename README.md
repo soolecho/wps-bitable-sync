@@ -20,9 +20,9 @@
 
 国内镜像加速（把 GitHub 链接拼在镜像域名后面即可，`gh-proxy.com` 已实测可用）：
 
-- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.2/WpsBitableSync-Setup-1.0.2.exe`
-- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.2/WpsBitableSync-Setup-1.0.2.exe`
-- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.2/WpsBitableSync-Setup-1.0.2.exe`
+- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.3/WpsBitableSync-Setup-1.0.3.exe`
+- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.3/WpsBitableSync-Setup-1.0.3.exe`
+- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.3/WpsBitableSync-Setup-1.0.3.exe`
 
 > 镜像为第三方加速服务，若失效请直接使用 GitHub Releases 链接。
 
