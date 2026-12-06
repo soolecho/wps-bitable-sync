@@ -279,6 +279,9 @@ def default_app_config() -> dict:
             "clear": True,
             "chunk_rows": 50,
             "fill_columns": "",
+            "sanitize_enabled": False,
+            "sanitize_columns": "",
+            "sanitize_chars": ":,",
         },
         "include_header": True,
         "mapping": [],
@@ -643,6 +646,14 @@ class MainWindow(QMainWindow):
         self.dst_fill_columns.setPlaceholderText(
             "如 F 或 F,G；留空则不填充（公式列不参与数据写入）"
         )
+        self.sanitize_enable = QCheckBox("启用字符清理（仅影响写入目标表，不改源表）")
+        self.sanitize_enable.toggled.connect(self._update_sanitize_state)
+        self.sanitize_columns = QLineEdit()
+        self.sanitize_columns.setPlaceholderText(
+            "源字段名，逗号分隔；留空表示全部字段"
+        )
+        self.sanitize_chars = QLineEdit()
+        self.sanitize_chars.setPlaceholderText("要删除的字符，如 :,，；")
 
         target_form.addRow("Webhook 链接", self.dst_webhook)
         target_form.addRow("脚本令牌", self.dst_token)
@@ -651,6 +662,10 @@ class MainWindow(QMainWindow):
         target_form.addRow("", self.dst_clear)
         target_form.addRow("每批写入行数", self.dst_chunk_rows)
         target_form.addRow("公式填充列", self.dst_fill_columns)
+        target_form.addRow("", self.sanitize_enable)
+        target_form.addRow("清理字段", self.sanitize_columns)
+        target_form.addRow("清理字符", self.sanitize_chars)
+        self._update_sanitize_state(False)
 
         outer.addWidget(source_box)
         outer.addWidget(target_box)
@@ -827,6 +842,12 @@ class MainWindow(QMainWindow):
 
     # ---------------- 配置回填 / 收集 ----------------
 
+    def _update_sanitize_state(self, enabled: bool | None = None) -> None:
+        if enabled is None:
+            enabled = self.sanitize_enable.isChecked()
+        self.sanitize_columns.setEnabled(enabled)
+        self.sanitize_chars.setEnabled(enabled)
+
     def _apply_config(self, config: dict) -> None:
         # 切换配置时清空上一个配置的缓存
         self.sheets_cache = {}
@@ -861,6 +882,10 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             self.dst_chunk_rows.setValue(50)
         self.dst_fill_columns.setText(str(target.get("fill_columns") or ""))
+        self.sanitize_enable.setChecked(bool(target.get("sanitize_enabled", False)))
+        self.sanitize_columns.setText(str(target.get("sanitize_columns") or ""))
+        self.sanitize_chars.setText(str(target.get("sanitize_chars") or ":,"))
+        self._update_sanitize_state()
 
         self.header_check.setChecked(bool(config.get("include_header", True)))
 
@@ -926,6 +951,9 @@ class MainWindow(QMainWindow):
                 "clear": self.dst_clear.isChecked(),
                 "chunk_rows": self.dst_chunk_rows.value(),
                 "fill_columns": self.dst_fill_columns.text().strip(),
+                "sanitize_enabled": self.sanitize_enable.isChecked(),
+                "sanitize_columns": self.sanitize_columns.text().strip(),
+                "sanitize_chars": self.sanitize_chars.text(),
             },
             "include_header": self.header_check.isChecked(),
             "mapping": self._mapping_entries(),
@@ -1436,6 +1464,9 @@ class MainWindow(QMainWindow):
             include_header=self.header_check.isChecked(),
             target_columns_raw=target_columns_raw,
             target_fill_columns_raw=self.dst_fill_columns.text().strip(),
+            sanitize_enabled=self.sanitize_enable.isChecked(),
+            sanitize_columns_raw=self.sanitize_columns.text().strip(),
+            sanitize_chars=self.sanitize_chars.text(),
         )
 
     def _start_sync(self, auto: bool) -> None:

@@ -51,11 +51,20 @@ def _field_dict(record: Any) -> dict:
     return {}
 
 
+def strip_chars(value: Any, chars: str) -> Any:
+    """删除字符串中的指定字符；非字符串原样返回。"""
+    if not chars or not isinstance(value, str):
+        return value
+    return value.translate({ord(char): None for char in chars})
+
+
 def records_to_matrix(
     records: list,
     columns: list[tuple[str, str]] | None = None,
     field_order: list[str] | None = None,
     include_header: bool = True,
+    sanitize_columns: set[str] | None = None,
+    sanitize_chars: str = "",
 ) -> tuple[list[list[Any]], list[str]]:
     """返回 (二维数组, 配置中存在但源表缺失的字段)。"""
     if not isinstance(records, list):
@@ -84,9 +93,16 @@ def records_to_matrix(
     matrix: list[list[Any]] = []
     if include_header:
         matrix.append([dst for _, dst in selected])
+    sanitize_columns = sanitize_columns or set()
     for record in records:
         fields = _field_dict(record)
-        matrix.append([flatten(fields.get(src)) for src, _ in selected])
+        row: list[Any] = []
+        for src, _ in selected:
+            value = flatten(fields.get(src))
+            if sanitize_chars and (not sanitize_columns or src in sanitize_columns):
+                value = strip_chars(value, sanitize_chars)
+            row.append(value)
+        matrix.append(row)
 
     return matrix, missing
 

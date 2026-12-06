@@ -48,6 +48,9 @@ class Config:
     include_header: bool
     target_columns_raw: str = ""
     target_fill_columns_raw: str = ""
+    sanitize_enabled: bool = False
+    sanitize_columns_raw: str = ""
+    sanitize_chars: str = ""
 
 
 def _env(name: str, default: str = "") -> str:
@@ -81,6 +84,9 @@ def load_config() -> Config:
         include_header=_env("INCLUDE_HEADER", "1") not in ("0", "false", "False"),
         target_columns_raw=_env("TARGET_COLUMNS"),
         target_fill_columns_raw=_env("TARGET_FILL_COLUMNS"),
+        sanitize_enabled=_env("SANITIZE_ENABLED", "0") not in ("0", "false", "False"),
+        sanitize_columns_raw=_env("SANITIZE_COLUMNS"),
+        sanitize_chars=_env("SANITIZE_CHARS"),
     )
 
 
@@ -309,11 +315,22 @@ def run_once(cfg: Config, dry_run: bool, dump_path: str | None, max_records: int
         )
         logging.info("源数据已保存到 %s", dump_path)
 
+    sanitize_columns = {
+        name.strip()
+        for name in (cfg.sanitize_columns_raw or "").split(",")
+        if name.strip()
+    }
+    if cfg.sanitize_enabled and cfg.sanitize_chars:
+        scope = "、".join(sorted(sanitize_columns)) if sanitize_columns else "全部字段"
+        logging.info("写入前清理字符：%s 中的 %s", scope, repr(cfg.sanitize_chars))
+
     matrix, missing = transform.records_to_matrix(
         records,
         columns=transform.parse_columns(cfg.columns_raw),
         field_order=field_order,
         include_header=cfg.include_header,
+        sanitize_columns=sanitize_columns if cfg.sanitize_enabled else None,
+        sanitize_chars=cfg.sanitize_chars if cfg.sanitize_enabled else "",
     )
     if missing:
         logging.warning("以下字段在源表中不存在，已跳过：%s", "、".join(missing))
