@@ -51,11 +51,29 @@ def _field_dict(record: Any) -> dict:
     return {}
 
 
-def strip_chars(value: Any, chars: str) -> Any:
-    """删除字符串中的指定字符；非字符串原样返回。"""
-    if not chars or not isinstance(value, str):
-        return value
-    return value.translate({ord(char): None for char in chars})
+def process_value(
+    value: Any,
+    chars: str = "",
+    trim_start: int = 0,
+    trim_end: int = 0,
+    prefix: str = "",
+    suffix: str = "",
+) -> Any:
+    """对写入目标表的值做字符处理；非文本值仅在需要加前后缀时转成文本。"""
+    if isinstance(value, str):
+        text = value
+        if chars:
+            text = text.translate({ord(char): None for char in chars})
+        if trim_start:
+            text = text[trim_start:]
+        if trim_end:
+            text = text[:-trim_end] if trim_end < len(text) else ""
+        if text:
+            text = f"{prefix}{text}{suffix}"
+        return text
+    if isinstance(value, (int, float, bool)) and (prefix or suffix):
+        return f"{prefix}{value}{suffix}"
+    return value
 
 
 def records_to_matrix(
@@ -63,8 +81,7 @@ def records_to_matrix(
     columns: list[tuple[str, str]] | None = None,
     field_order: list[str] | None = None,
     include_header: bool = True,
-    sanitize_columns: set[str] | None = None,
-    sanitize_chars: str = "",
+    sanitize_rules: list[dict] | None = None,
 ) -> tuple[list[list[Any]], list[str]]:
     """返回 (二维数组, 配置中存在但源表缺失的字段)。"""
     if not isinstance(records, list):
@@ -93,14 +110,23 @@ def records_to_matrix(
     matrix: list[list[Any]] = []
     if include_header:
         matrix.append([dst for _, dst in selected])
-    sanitize_columns = sanitize_columns or set()
+    rules = [rule for rule in (sanitize_rules or []) if isinstance(rule, dict)]
     for record in records:
         fields = _field_dict(record)
         row: list[Any] = []
         for src, _ in selected:
             value = flatten(fields.get(src))
-            if sanitize_chars and (not sanitize_columns or src in sanitize_columns):
-                value = strip_chars(value, sanitize_chars)
+            for rule in rules:
+                if rule.get("source") and rule["source"] != src:
+                    continue
+                value = process_value(
+                    value,
+                    chars=str(rule.get("chars") or ""),
+                    trim_start=int(rule.get("trim_start") or 0),
+                    trim_end=int(rule.get("trim_end") or 0),
+                    prefix=str(rule.get("prefix") or ""),
+                    suffix=str(rule.get("suffix") or ""),
+                )
             row.append(value)
         matrix.append(row)
 

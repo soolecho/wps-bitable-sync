@@ -15,7 +15,7 @@ import os
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -49,12 +49,44 @@ class Config:
     target_columns_raw: str = ""
     target_fill_columns_raw: str = ""
     sanitize_enabled: bool = False
-    sanitize_columns_raw: str = ""
-    sanitize_chars: str = ""
+    sanitize_rules: list[dict] = field(default_factory=list)
 
 
 def _env(name: str, default: str = "") -> str:
     return (os.environ.get(name) or default).strip()
+
+
+def _env_int(name: str, default: int = 0) -> int:
+    try:
+        return int(_env(name, str(default)) or default)
+    except ValueError:
+        return default
+
+
+def _env_sanitize_rules() -> list[dict]:
+    chars = _env("SANITIZE_CHARS")
+    trim_start = _env_int("SANITIZE_TRIM_START")
+    trim_end = _env_int("SANITIZE_TRIM_END")
+    prefix = _env("SANITIZE_PREFIX")
+    suffix = _env("SANITIZE_SUFFIX")
+    if not any((chars, trim_start, trim_end, prefix, suffix)):
+        return []
+    columns = [
+        part.strip()
+        for part in _env("SANITIZE_COLUMNS").split(",")
+        if part.strip()
+    ] or [""]
+    return [
+        {
+            "source": source,
+            "chars": chars,
+            "trim_start": trim_start,
+            "trim_end": trim_end,
+            "prefix": prefix,
+            "suffix": suffix,
+        }
+        for source in columns
+    ]
 
 
 def _require(value: str, name: str) -> str:
@@ -85,8 +117,7 @@ def load_config() -> Config:
         target_columns_raw=_env("TARGET_COLUMNS"),
         target_fill_columns_raw=_env("TARGET_FILL_COLUMNS"),
         sanitize_enabled=_env("SANITIZE_ENABLED", "0") not in ("0", "false", "False"),
-        sanitize_columns_raw=_env("SANITIZE_COLUMNS"),
-        sanitize_chars=_env("SANITIZE_CHARS"),
+        sanitize_rules=_env_sanitize_rules(),
     )
 
 
@@ -315,22 +346,32 @@ def run_once(cfg: Config, dry_run: bool, dump_path: str | None, max_records: int
         )
         logging.info("源数据已保存到 %s", dump_path)
 
-    sanitize_columns = {
-        name.strip()
-        for name in (cfg.sanitize_columns_raw or "").split(",")
-        if name.strip()
-    }
-    if cfg.sanitize_enabled and cfg.sanitize_chars:
-        scope = "、".join(sorted(sanitize_columns)) if sanitize_columns else "全部字段"
-        logging.info("写入前清理字符：%s 中的 %s", scope, repr(cfg.sanitize_chars))
+    rules = [
+        rule for rule in (cfg.sanitize_rules or []) if isinstance(rule, dict)
+    ]
+    if cfg.sanitize_enabled:
+        for rule in rules:
+            scope = str(rule.get("source") or "全部字段")
+            ops = []
+            if rule.get("chars"):
+                ops.append(f"删除字符 {rule['chars']!r}")
+            if rule.get("trim_start"):
+                ops.append(f"删除开头 {rule['trim_start']} 字符")
+            if rule.get("trim_end"):
+                ops.append(f"删除结尾 {rule['trim_end']} 字符")
+            if rule.get("prefix"):
+                ops.append(f"前缀 {rule['prefix']!r}")
+            if rule.get("suffix"):
+                ops.append(f"后缀 {rule['suffix']!r}")
+            if ops:
+                logging.info("写入前内容处理：%s（%s）", scope, "，".join(ops))
 
     matrix, missing = transform.records_to_matrix(
         records,
         columns=transform.parse_columns(cfg.columns_raw),
         field_order=field_order,
         include_header=cfg.include_header,
-        sanitize_columns=sanitize_columns if cfg.sanitize_enabled else None,
-        sanitize_chars=cfg.sanitize_chars if cfg.sanitize_enabled else "",
+        sanitize_rules=rules if cfg.sanitize_enabled else None,
     )
     if missing:
         logging.warning("以下字段在源表中不存在，已跳过：%s", "、".join(missing))

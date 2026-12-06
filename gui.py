@@ -280,8 +280,7 @@ def default_app_config() -> dict:
             "chunk_rows": 50,
             "fill_columns": "",
             "sanitize_enabled": False,
-            "sanitize_columns": "",
-            "sanitize_chars": ":,",
+            "sanitize_rules": [],
         },
         "include_header": True,
         "mapping": [],
@@ -575,6 +574,7 @@ class MainWindow(QMainWindow):
         tabs = QTabWidget()
         tabs.addTab(self._build_connection_tab(), "连接配置")
         tabs.addTab(self._build_mapping_tab(), "列映射")
+        tabs.addTab(self._build_content_tab(), "内容处理")
         tabs.addTab(self._build_schedule_tab(), "定时任务")
         layout.addWidget(tabs, 3)
 
@@ -646,14 +646,6 @@ class MainWindow(QMainWindow):
         self.dst_fill_columns.setPlaceholderText(
             "如 F 或 F,G；留空则不填充（公式列不参与数据写入）"
         )
-        self.sanitize_enable = QCheckBox("启用字符清理（仅影响写入目标表，不改源表）")
-        self.sanitize_enable.toggled.connect(self._update_sanitize_state)
-        self.sanitize_columns = QLineEdit()
-        self.sanitize_columns.setPlaceholderText(
-            "源字段名，逗号分隔；留空表示全部字段"
-        )
-        self.sanitize_chars = QLineEdit()
-        self.sanitize_chars.setPlaceholderText("要删除的字符，如 :,，；")
 
         target_form.addRow("Webhook 链接", self.dst_webhook)
         target_form.addRow("脚本令牌", self.dst_token)
@@ -662,10 +654,6 @@ class MainWindow(QMainWindow):
         target_form.addRow("", self.dst_clear)
         target_form.addRow("每批写入行数", self.dst_chunk_rows)
         target_form.addRow("公式填充列", self.dst_fill_columns)
-        target_form.addRow("", self.sanitize_enable)
-        target_form.addRow("清理字段", self.sanitize_columns)
-        target_form.addRow("清理字符", self.sanitize_chars)
-        self._update_sanitize_state(False)
 
         outer.addWidget(source_box)
         outer.addWidget(target_box)
@@ -720,6 +708,152 @@ class MainWindow(QMainWindow):
         buttons.addWidget(self.header_check)
         outer.addLayout(buttons)
         return page
+
+    def _build_content_tab(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+
+        hint = QLabel(
+            "只处理写入目标表的内容，源表不会被修改。每行一条规则，"
+            "「源字段」留空表示全部字段；同一字段的多条规则按表格顺序依次执行。"
+            "处理顺序：删除字符 → 删除开头 → 删除结尾 → 添加前后缀。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #5b6474;")
+        outer.addWidget(hint)
+
+        self.sanitize_enable = QCheckBox("启用写入前内容处理（独立开关，随配置保存）")
+        self.sanitize_enable.toggled.connect(self._update_sanitize_state)
+        outer.addWidget(self.sanitize_enable)
+
+        self.sanitize_table = QTableWidget(0, 6)
+        self.sanitize_table.setHorizontalHeaderLabels(
+            ["源字段", "删除字符", "删开头", "删结尾", "添加前缀", "添加后缀"]
+        )
+        self.sanitize_table.verticalHeader().setVisible(False)
+        self.sanitize_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        header = self.sanitize_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        outer.addWidget(self.sanitize_table, 1)
+
+        buttons = QHBoxLayout()
+        self.btn_add_sanitize = QPushButton("添加规则")
+        self.btn_add_sanitize.clicked.connect(lambda: self._add_sanitize_rule())
+        self.btn_del_sanitize = QPushButton("删除选中")
+        self.btn_del_sanitize.clicked.connect(self._remove_sanitize_rules)
+        buttons.addWidget(self.btn_add_sanitize)
+        buttons.addWidget(self.btn_del_sanitize)
+        buttons.addStretch()
+        outer.addLayout(buttons)
+        self._update_sanitize_state(False)
+        return page
+
+    def _add_sanitize_rule(self, rule: dict | None = None) -> None:
+        rule = rule or {}
+        row = self.sanitize_table.rowCount()
+        self.sanitize_table.insertRow(row)
+        self.sanitize_table.setItem(
+            row, 0, QTableWidgetItem(str(rule.get("source") or ""))
+        )
+        self.sanitize_table.setItem(
+            row, 1, QTableWidgetItem(str(rule.get("chars") or ""))
+        )
+        for column, key in ((2, "trim_start"), (3, "trim_end")):
+            spin = QSpinBox()
+            spin.setRange(0, 1000)
+            spin.setValue(int(rule.get(key) or 0))
+            self.sanitize_table.setCellWidget(row, column, spin)
+        self.sanitize_table.setItem(
+            row, 4, QTableWidgetItem(str(rule.get("prefix") or ""))
+        )
+        self.sanitize_table.setItem(
+            row, 5, QTableWidgetItem(str(rule.get("suffix") or ""))
+        )
+
+    def _remove_sanitize_rules(self) -> None:
+        rows = sorted(
+            {index.row() for index in self.sanitize_table.selectedIndexes()},
+            reverse=True,
+        )
+        for row in rows:
+            self.sanitize_table.removeRow(row)
+
+    def _sanitize_rules(self) -> list[dict]:
+        rules: list[dict] = []
+        for row in range(self.sanitize_table.rowCount()):
+            texts = []
+            for column in (0, 1, 4, 5):
+                item = self.sanitize_table.item(row, column)
+                texts.append(item.text().strip() if item else "")
+            spins = []
+            for column in (2, 3):
+                widget = self.sanitize_table.cellWidget(row, column)
+                spins.append(widget.value() if isinstance(widget, QSpinBox) else 0)
+            source, chars, prefix, suffix = texts
+            trim_start, trim_end = spins
+            if not any((source, chars, trim_start, trim_end, prefix, suffix)):
+                continue
+            rules.append(
+                {
+                    "source": source,
+                    "chars": chars,
+                    "trim_start": trim_start,
+                    "trim_end": trim_end,
+                    "prefix": prefix,
+                    "suffix": suffix,
+                }
+            )
+        return rules
+
+    def _set_sanitize_rules(self, rules: list[dict]) -> None:
+        self.sanitize_table.setRowCount(0)
+        for rule in rules:
+            if isinstance(rule, dict):
+                self._add_sanitize_rule(rule)
+
+    @staticmethod
+    def _config_sanitize_rules(target: dict) -> list[dict]:
+        rules = target.get("sanitize_rules")
+        if isinstance(rules, list) and rules:
+            return [rule for rule in rules if isinstance(rule, dict)]
+
+        # 兼容 v1.0.3 的单一规则配置
+        chars = str(target.get("sanitize_chars") or "")
+        try:
+            trim_start = int(target.get("sanitize_trim_start") or 0)
+        except (TypeError, ValueError):
+            trim_start = 0
+        try:
+            trim_end = int(target.get("sanitize_trim_end") or 0)
+        except (TypeError, ValueError):
+            trim_end = 0
+        prefix = str(target.get("sanitize_prefix") or "")
+        suffix = str(target.get("sanitize_suffix") or "")
+        if not any((chars, trim_start, trim_end, prefix, suffix)):
+            return []
+        columns = [
+            part.strip()
+            for part in str(target.get("sanitize_columns") or "").split(",")
+            if part.strip()
+        ] or [""]
+        return [
+            {
+                "source": source,
+                "chars": chars,
+                "trim_start": trim_start,
+                "trim_end": trim_end,
+                "prefix": prefix,
+                "suffix": suffix,
+            }
+            for source in columns
+        ]
 
     def _build_schedule_tab(self) -> QWidget:
         page = QWidget()
@@ -845,8 +979,9 @@ class MainWindow(QMainWindow):
     def _update_sanitize_state(self, enabled: bool | None = None) -> None:
         if enabled is None:
             enabled = self.sanitize_enable.isChecked()
-        self.sanitize_columns.setEnabled(enabled)
-        self.sanitize_chars.setEnabled(enabled)
+        self.sanitize_table.setEnabled(enabled)
+        self.btn_add_sanitize.setEnabled(enabled)
+        self.btn_del_sanitize.setEnabled(enabled)
 
     def _apply_config(self, config: dict) -> None:
         # 切换配置时清空上一个配置的缓存
@@ -883,8 +1018,7 @@ class MainWindow(QMainWindow):
             self.dst_chunk_rows.setValue(50)
         self.dst_fill_columns.setText(str(target.get("fill_columns") or ""))
         self.sanitize_enable.setChecked(bool(target.get("sanitize_enabled", False)))
-        self.sanitize_columns.setText(str(target.get("sanitize_columns") or ""))
-        self.sanitize_chars.setText(str(target.get("sanitize_chars") or ":,"))
+        self._set_sanitize_rules(self._config_sanitize_rules(target))
         self._update_sanitize_state()
 
         self.header_check.setChecked(bool(config.get("include_header", True)))
@@ -952,8 +1086,7 @@ class MainWindow(QMainWindow):
                 "chunk_rows": self.dst_chunk_rows.value(),
                 "fill_columns": self.dst_fill_columns.text().strip(),
                 "sanitize_enabled": self.sanitize_enable.isChecked(),
-                "sanitize_columns": self.sanitize_columns.text().strip(),
-                "sanitize_chars": self.sanitize_chars.text(),
+                "sanitize_rules": self._sanitize_rules(),
             },
             "include_header": self.header_check.isChecked(),
             "mapping": self._mapping_entries(),
@@ -1465,8 +1598,7 @@ class MainWindow(QMainWindow):
             target_columns_raw=target_columns_raw,
             target_fill_columns_raw=self.dst_fill_columns.text().strip(),
             sanitize_enabled=self.sanitize_enable.isChecked(),
-            sanitize_columns_raw=self.sanitize_columns.text().strip(),
-            sanitize_chars=self.sanitize_chars.text(),
+            sanitize_rules=self._sanitize_rules(),
         )
 
     def _start_sync(self, auto: bool) -> None:
