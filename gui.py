@@ -427,19 +427,29 @@ class QtLogHandler(logging.Handler):
 
 
 class SyncWorker(QThread):
-    finished_result = pyqtSignal(bool, str)
-
-    def __init__(self, config: sync.Config, parent=None) -> None:
+    def __init__(
+        self,
+        config: sync.Config,
+        name: str = "",
+        reason: str = "",
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self.config = config
+        self.name = name
+        self.reason = reason
+        self.ok: bool | None = None
+        self.message = ""
 
     def run(self) -> None:
         try:
             sync.run_once(self.config, dry_run=False, dump_path=None, max_records=None)
-            self.finished_result.emit(True, "同步完成")
+            self.ok = True
+            self.message = "同步完成"
         except (Exception, SystemExit) as exc:
             logging.error("同步失败：%s", exc)
-            self.finished_result.emit(False, str(exc))
+            self.ok = False
+            self.message = str(exc)
 
 
 class FetchWorker(QThread):
@@ -491,6 +501,60 @@ class TargetColumnsWorker(QThread):
 # --------------------------------------------------------------------------- #
 
 
+def normalize_mapping_entries(entries: object) -> list[dict]:
+    """把配置里的字段映射统一成 enabled/source/target_col/target_name。"""
+    result: list[dict] = []
+    if not isinstance(entries, list):
+        return result
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("source") or "").strip()
+        if not name:
+            continue
+        target_col = str(item.get("target_col") or "").strip().upper()
+        target_name = str(item.get("target_name") or "").strip()
+        # 兼容旧配置：target 曾经表示目标表头名称
+        legacy = str(item.get("target") or "").strip()
+        if not target_col and re.fullmatch(r"[A-Za-z]{1,3}", legacy):
+            target_col = legacy.upper()
+        elif not target_name and legacy:
+            target_name = legacy
+        if not target_name and not target_col:
+            target_name = name
+        result.append(
+            {
+                "enabled": bool(item.get("enabled", True)),
+                "source": name,
+                "target_col": target_col,
+                "target_name": target_name,
+            }
+        )
+    return result
+
+
+def mapping_values(entries: list[dict]) -> tuple[str, str]:
+    """返回 (COLUMNS 配置, 目标列字母配置)。"""
+    parts: list[str] = []
+    columns: list[str] = []
+    for entry in entries:
+        if not entry.get("enabled", True):
+            continue
+        source = str(entry.get("source") or "").strip()
+        if not source:
+            continue
+        name = str(entry.get("target_name") or source).strip() or source
+        parts.append(f"{source}={name}" if name != source else source)
+        columns.append(str(entry.get("target_col") or "").strip())
+
+    if columns and any(columns) and not all(columns):
+        raise ValueError(
+            "部分字段未选择「目标列」，请补齐后再同步；或全部留空按顺序连续写入"
+        )
+    target_columns = ",".join(columns) if columns and all(columns) else ""
+    return ",".join(parts), target_columns
+
+
 class MainWindow(QMainWindow):
     log_line = pyqtSignal(str)
 
@@ -506,6 +570,12 @@ class MainWindow(QMainWindow):
         self.fetch_worker: FetchWorker | None = None
         self.target_worker: TargetColumnsWorker | None = None
         self.scheduler: Scheduler | None = None
+        self.profile_schedulers: dict[str, Scheduler] = {}
+        self.sync_queue: list[tuple[str, sync.Config, str]] = []
+        self._active_name: str | None = None
+        self._scheduler_warnings: dict[str, str] = {}
+        self._scheduler_names: list[str] = []
+        self._loading_config = False
         self.tray: QSystemTrayIcon | None = None
         self._allow_quit = False
         self._tray_tip_shown = False
@@ -859,8 +929,17 @@ class MainWindow(QMainWindow):
         page = QWidget()
         outer = QVBoxLayout(page)
 
-        self.schedule_enable = QCheckBox("启用定时同步（软件在运行 / 托盘后台时自动触发）")
+        self.schedule_enable = QCheckBox(
+            "启用此配置的后台定时同步（可同时启用多个配置）"
+        )
         outer.addWidget(self.schedule_enable)
+        schedule_hint = QLabel(
+            "每个配置独立保存开关和定时规则；多个配置同时到点时按顺序排队执行，"
+            "不会并发写入。"
+        )
+        schedule_hint.setWordWrap(True)
+        schedule_hint.setStyleSheet("color: #5b6474;")
+        outer.addWidget(schedule_hint)
 
         weekday_box = QGroupBox("执行日期")
         weekday_layout = QHBoxLayout(weekday_box)
@@ -984,6 +1063,7 @@ class MainWindow(QMainWindow):
         self.btn_del_sanitize.setEnabled(enabled)
 
     def _apply_config(self, config: dict) -> None:
+        self._loading_config = True
         # 切换配置时清空上一个配置的缓存
         self.sheets_cache = {}
         self.target_columns = []
@@ -1023,32 +1103,7 @@ class MainWindow(QMainWindow):
 
         self.header_check.setChecked(bool(config.get("include_header", True)))
 
-        entries = []
-        for item in config.get("mapping") or []:
-            if not isinstance(item, dict):
-                continue
-            name = str(item.get("source") or "").strip()
-            if not name:
-                continue
-            target_col = str(item.get("target_col") or "").strip().upper()
-            target_name = str(item.get("target_name") or "").strip()
-            # 兼容旧配置：target 曾经表示目标表头名称
-            legacy = str(item.get("target") or "").strip()
-            if not target_col and re.fullmatch(r"[A-Za-z]{1,3}", legacy):
-                target_col = legacy.upper()
-            elif not target_name and legacy:
-                target_name = legacy
-            if not target_name and not target_col:
-                target_name = name
-            entries.append(
-                {
-                    "enabled": bool(item.get("enabled", True)),
-                    "source": name,
-                    "target_col": target_col,
-                    "target_name": target_name,
-                }
-            )
-        self._set_mapping_entries(entries)
+        self._set_mapping_entries(normalize_mapping_entries(config.get("mapping")))
 
         schedule = ScheduleConfig.from_dict(config.get("schedule") or {})
         self.schedule_enable.setChecked(schedule.enabled)
@@ -1061,6 +1116,7 @@ class MainWindow(QMainWindow):
         self._set_time_edit(self.interval_start, schedule.interval_start)
         self._set_time_edit(self.interval_end, schedule.interval_end)
         self.interval_minutes.setValue(schedule.interval_minutes)
+        self._loading_config = False
 
     @staticmethod
     def _set_time_edit(widget: QTimeEdit, text: str) -> None:
@@ -1127,6 +1183,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "保存失败", f"无法写入 {path}：{exc}")
             return
         self.app_config = data
+        if not self._loading_config:
+            self._apply_scheduler()
         if not silent:
             self.statusBar().showMessage("配置已保存", 3000)
             logging.info("配置已保存到 %s", path)
@@ -1315,25 +1373,6 @@ class MainWindow(QMainWindow):
         entries[row], entries[target] = entries[target], entries[row]
         self._set_mapping_entries(entries)
         self.mapping_table.setCurrentCell(target, 1)
-
-    def _mapping_for_sync(self) -> tuple[str, str]:
-        """返回 (COLUMNS 配置, 目标列字母配置)。"""
-        parts: list[str] = []
-        columns: list[str] = []
-        for entry in self._mapping_entries():
-            if not entry["enabled"]:
-                continue
-            source = entry["source"]
-            name = entry["target_name"] or source
-            parts.append(f"{source}={name}" if name != source else source)
-            columns.append(entry["target_col"])
-
-        if columns and any(columns) and not all(columns):
-            raise ValueError(
-                "部分字段未选择「目标列」，请补齐后再同步；或全部留空按顺序连续写入"
-            )
-        target_columns = ",".join(columns) if columns and all(columns) else ""
-        return ",".join(parts), target_columns
 
     def _refresh_mapping(self, force: bool = False) -> None:
         fields = self.sheets_cache.get(self._current_sheet_id(), [])
@@ -1576,34 +1615,67 @@ class MainWindow(QMainWindow):
             return False
         return True
 
-    def _build_sync_config(self) -> sync.Config:
-        sheet_id: Any = self._current_sheet_id()
+    def _sync_config_from_dict(self, data: dict) -> sync.Config:
+        """从配置文件数据构建同步配置，供当前界面和后台配置共用。"""
+        source = data.get("source") or {}
+        target = data.get("target") or {}
+        missing: list[str] = []
+        if not str(source.get("webhook") or "").strip():
+            missing.append("源表 Webhook")
+        if not str(source.get("token") or "").strip():
+            missing.append("源表脚本令牌")
+        if not str(source.get("sheet_id") or "").strip():
+            missing.append("源数据表")
+        if not str(target.get("webhook") or "").strip():
+            missing.append("目标 Webhook")
+        if not str(target.get("token") or "").strip():
+            missing.append("目标脚本令牌")
+        if missing:
+            raise ValueError("配置不完整：" + "、".join(missing))
+
+        sheet_id: Any = str(source.get("sheet_id") or "").strip()
         if sheet_id.isdigit():
             sheet_id = int(sheet_id)
-        columns_raw, target_columns_raw = self._mapping_for_sync()
+        columns_raw, target_columns_raw = mapping_values(
+            normalize_mapping_entries(data.get("mapping"))
+        )
+        try:
+            page_size = int(source.get("page_size") or 200)
+        except (TypeError, ValueError):
+            page_size = 200
+        try:
+            chunk_rows = int(target.get("chunk_rows") or 50)
+        except (TypeError, ValueError):
+            chunk_rows = 50
+
         return sync.Config(
-            source_webhook=self.src_webhook.text().strip(),
-            source_token=self.src_token.text().strip(),
+            source_webhook=str(source.get("webhook") or "").strip(),
+            source_token=str(source.get("token") or "").strip(),
             source_sheet_id=sheet_id,
-            source_view_id=self.src_view.text().strip(),
-            source_page_size=self.src_page_size.value(),
-            target_webhook=self.dst_webhook.text().strip(),
-            target_token=self.dst_token.text().strip(),
-            target_sheet_name=self.dst_sheet.text().strip(),
-            target_start_cell=self.dst_start_cell.text().strip() or "A1",
-            target_clear=self.dst_clear.isChecked(),
-            target_chunk_rows=self.dst_chunk_rows.value(),
+            source_view_id=str(source.get("view_id") or "").strip(),
+            source_page_size=max(50, min(1000, page_size)),
+            target_webhook=str(target.get("webhook") or "").strip(),
+            target_token=str(target.get("token") or "").strip(),
+            target_sheet_name=str(target.get("sheet_name") or "").strip(),
+            target_start_cell=str(target.get("start_cell") or "A1").strip() or "A1",
+            target_clear=bool(target.get("clear", True)),
+            target_chunk_rows=max(10, min(5000, chunk_rows)),
             columns_raw=columns_raw,
-            include_header=self.header_check.isChecked(),
+            include_header=bool(data.get("include_header", True)),
             target_columns_raw=target_columns_raw,
-            target_fill_columns_raw=self.dst_fill_columns.text().strip(),
-            sanitize_enabled=self.sanitize_enable.isChecked(),
-            sanitize_rules=self._sanitize_rules(),
+            target_fill_columns_raw=str(target.get("fill_columns") or "").strip(),
+            sanitize_enabled=bool(target.get("sanitize_enabled", False)),
+            sanitize_rules=self._config_sanitize_rules(target),
         )
 
+    def _build_sync_config(self) -> sync.Config:
+        return self._sync_config_from_dict(self._collect_form())
+
     def _start_sync(self, auto: bool) -> None:
-        if self.worker is not None and self.worker.isRunning():
-            logging.warning("已有同步任务在运行，跳过本次触发")
+        if self._active_name or (self.worker is not None and self.worker.isRunning()):
+            logging.warning("已有同步任务在运行，请稍后")
+            if not auto:
+                self.statusBar().showMessage("已有同步任务在运行，请稍后", 5000)
             return
         if not self._validate(show_box=not auto):
             return
@@ -1612,38 +1684,156 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             logging.warning("%s", exc)
             if not auto:
-                QMessageBox.warning(self, "列映射不完整", str(exc))
+                QMessageBox.warning(self, "配置不完整", str(exc))
             return
 
         self._save_config(silent=True)
+        self._enqueue_sync(
+            self.current_profile,
+            sync_config,
+            "定时触发" if auto else "手动触发",
+        )
+
+    def _enqueue_sync(self, name: str, config: sync.Config, reason: str) -> None:
+        if self._active_name == name:
+            logging.warning("配置「%s」正在同步，跳过重复触发（%s）", name, reason)
+            return
+        if any(item[0] == name for item in self.sync_queue):
+            logging.warning("配置「%s」已在队列中，跳过重复触发（%s）", name, reason)
+            return
+        self.sync_queue.append((name, config, reason))
+        position = len(self.sync_queue)
+        logging.info(
+            "配置「%s」加入同步队列（%s）%s",
+            name,
+            reason,
+            f"，前面还有 {position - 1} 个" if position > 1 else "",
+        )
+        self._pump_sync_queue()
+
+    def _pump_sync_queue(self) -> None:
+        if self.worker is not None and self.worker.isRunning():
+            return
+        if not self.sync_queue:
+            self._active_name = None
+            self.btn_sync.setEnabled(True)
+            return
+
+        name, config, reason = self.sync_queue.pop(0)
+        self._active_name = name
         self.btn_sync.setEnabled(False)
-        self.statusBar().showMessage("正在同步…")
-        logging.info("开始同步%s", "（定时触发）" if auto else "")
+        remaining = len(self.sync_queue)
+        self.statusBar().showMessage(
+            f"正在同步配置：{name}"
+            + (f"（队列剩余 {remaining}）" if remaining else "")
+        )
+        logging.info(
+            "开始同步配置「%s」（%s）%s",
+            name,
+            reason,
+            f"，队列剩余 {remaining}" if remaining else "",
+        )
+        worker = SyncWorker(config, name, reason, self)
+        worker.finished.connect(self._on_worker_finished)
+        self.worker = worker
+        worker.start()
 
-        self.worker = SyncWorker(sync_config, self)
-        self.worker.finished_result.connect(self._on_sync_finished)
-        self.worker.start()
-
-    def _on_sync_finished(self, ok: bool, message: str) -> None:
-        self.btn_sync.setEnabled(True)
+    def _on_worker_finished(self) -> None:
+        worker = self.worker
+        if worker is None:
+            return
+        name = worker.name or self._active_name or self.current_profile
+        ok = bool(worker.ok)
+        message = worker.message or ("同步完成" if ok else "同步失败")
         if ok:
-            self.statusBar().showMessage("同步完成", 5000)
+            logging.info("配置「%s」同步完成", name)
+            self.statusBar().showMessage(f"配置「{name}」同步完成", 5000)
         else:
-            self.statusBar().showMessage(f"同步失败：{message}", 8000)
+            logging.error("配置「%s」同步失败：%s", name, message)
+            self.statusBar().showMessage(f"配置「{name}」同步失败：{message}", 8000)
+        self.worker = None
+        worker.deleteLater()
+        self._active_name = None
+        self._pump_sync_queue()
 
     # ---------------- 调度 ----------------
 
     def _apply_scheduler(self, *args) -> None:
+        if self._loading_config:
+            return
+        current_data = self._collect_form()
         try:
-            self.scheduler = Scheduler(self._collect_schedule())
+            current_schedule = ScheduleConfig.from_dict(
+                current_data.get("schedule") or {}
+            )
         except Exception as exc:  # 配置异常时不影响界面使用
-            self.scheduler = None
             logging.error("定时配置无效：%s", exc)
+            self.scheduler = None
+            self.profile_schedulers = {}
+            self._update_next_run()
+            return
+
+        existing = self.profile_schedulers
+        schedulers: dict[str, Scheduler] = {}
+        warnings: dict[str, str] = {}
+
+        def consider(name: str, data: dict, schedule: ScheduleConfig) -> None:
+            try:
+                self._sync_config_from_dict(data)
+            except ValueError as exc:
+                warnings[name] = str(exc)
+                return
+            old = existing.get(name)
+            if old is not None and old.config.to_dict() == schedule.to_dict():
+                schedulers[name] = old
+            else:
+                schedulers[name] = Scheduler(schedule)
+
+        if current_schedule.enabled:
+            consider(self.current_profile, current_data, current_schedule)
+
+        for name in list_profiles():
+            if name == self.current_profile:
+                continue
+            data = load_app_config(profile_path(name))
+            schedule = ScheduleConfig.from_dict(data.get("schedule") or {})
+            if not schedule.enabled:
+                continue
+            consider(name, data, schedule)
+
+        self.profile_schedulers = schedulers
+        self.scheduler = schedulers.get(self.current_profile)
+        if self.scheduler is None and not current_schedule.enabled:
+            # 仅用于界面显示「当前配置下次执行」
+            self.scheduler = Scheduler(current_schedule)
+
+        for name, reason in warnings.items():
+            if self._scheduler_warnings.get(name) != reason:
+                logging.warning("配置「%s」无法加入后台定时：%s", name, reason)
+        self._scheduler_warnings = warnings
+
+        names = sorted(schedulers)
+        if names != self._scheduler_names:
+            if names:
+                logging.info("后台定时已启用：%s", "、".join(names))
+            else:
+                logging.info("后台定时未启用")
+            self._scheduler_names = names
         self._update_next_run()
 
     def _update_next_run(self) -> None:
+        count = len(self.profile_schedulers)
+        suffix = f" ｜ 后台运行：{count} 个配置" if count else ""
+        self.next_run_label.setToolTip(
+            "后台已启用：" + "、".join(sorted(self.profile_schedulers))
+            if count
+            else ""
+        )
+        if self.current_profile in self._scheduler_warnings:
+            self.next_run_label.setText("当前配置：配置不完整，未加入后台定时" + suffix)
+            return
         if self.scheduler is None:
-            self.next_run_label.setText("下次执行：—")
+            self.next_run_label.setText("当前配置下次执行：—" + suffix)
             return
         try:
             upcoming = self.scheduler.next_run()
@@ -1651,24 +1841,38 @@ class MainWindow(QMainWindow):
             upcoming = None
         if upcoming:
             when, label = upcoming
-            self.next_run_label.setText(
-                f"下次执行：{when:%m-%d %H:%M}（{label}）"
-            )
+            text = f"当前配置下次执行：{when:%m-%d %H:%M}（{label}）"
         elif self.schedule_enable.isChecked():
-            self.next_run_label.setText("下次执行：—")
+            text = "当前配置下次执行：—"
         else:
-            self.next_run_label.setText("下次执行：未启用")
+            text = "当前配置：未启用定时"
+        self.next_run_label.setText(text + suffix)
 
     def _on_tick(self) -> None:
         self._follow_system_theme()
         self._update_next_run()
-        if self.scheduler is None:
-            return
-        labels = self.scheduler.due()
-        if not labels:
-            return
-        logging.info("定时触发：%s", "、".join(labels))
-        self._start_sync(auto=True)
+        due: list[tuple[str, list[str]]] = []
+        for name, scheduler in list(self.profile_schedulers.items()):
+            try:
+                labels = scheduler.due()
+            except Exception as exc:
+                logging.error("定时判断失败（%s）：%s", name, exc)
+                continue
+            if labels:
+                due.append((name, labels))
+
+        for name, labels in due:
+            try:
+                data = (
+                    self._collect_form()
+                    if name == self.current_profile
+                    else load_app_config(profile_path(name))
+                )
+                config = self._sync_config_from_dict(data)
+            except ValueError as exc:
+                logging.warning("配置「%s」定时触发失败：%s", name, exc)
+                continue
+            self._enqueue_sync(name, config, "、".join(labels))
 
     def _follow_system_theme(self) -> None:
         if str(self.theme_combo.currentData() or THEME_AUTO) != THEME_AUTO:
@@ -1797,6 +2001,7 @@ class MainWindow(QMainWindow):
         self.current_profile = clean
         self.app_config = data
         self._refresh_profiles(clean)
+        self._apply_scheduler()
         QSettings().setValue("profile", clean)
         self.statusBar().showMessage(f"已保存配置：{clean}", 4000)
         logging.info("配置文件已保存到 %s", path)

@@ -10,6 +10,7 @@
 - 全量同步：按批写入（默认 50 行/批），可勾选写入前清空旧数据
 - 公式列自动填充：写入后把公式列（如 `F`）从第一条数据行向下填充
 - 定时任务：按周几 + 时间点，或时间段内按间隔触发
+- 多配置后台运行：每个配置独立启用/关闭定时，时间重叠时自动排队执行
 - 系统托盘常驻，关闭窗口最小化到托盘
 - 单实例运行，重复启动会唤醒已有窗口
 - 浅色 / 深色 / 跟随系统三种外观
@@ -20,9 +21,9 @@
 
 国内镜像加速（把 GitHub 链接拼在镜像域名后面即可，`gh-proxy.com` 已实测可用）：
 
-- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.4/WpsBitableSync-Setup-1.0.4.exe`
-- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.4/WpsBitableSync-Setup-1.0.4.exe`
-- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.4/WpsBitableSync-Setup-1.0.4.exe`
+- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.5/WpsBitableSync-Setup-1.0.5.exe`
+- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.5/WpsBitableSync-Setup-1.0.5.exe`
+- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.5/WpsBitableSync-Setup-1.0.5.exe`
 
 > 镜像为第三方加速服务，若失效请直接使用 GitHub Releases 链接。
 
@@ -47,6 +48,14 @@
 3. 在「列映射」勾选字段，选择或输入目标列字母。
 4. 按需设置「写入前清空旧数据」「每批写入行数」「公式填充列」。
 5. 点「立即同步」，或在「定时任务」里配置自动同步。
+
+### 多配置后台定时
+
+每个配置（顶部「配置文件」下拉里的每一项）都独立保存自己的「启用定时同步」开关和定时规则。启用后，即使当前界面显示的是别的配置，它也会在后台按计划执行。
+
+- 多个配置同时到点：按顺序排队，一次只运行一个，不会并发写入。
+- 同一配置上一次还没跑完：本次触发会跳过，避免重复执行。
+- 修改开关或定时规则后，建议点一次「保存配置」，确保写入配置文件。
 
 ### 起始单元格
 
