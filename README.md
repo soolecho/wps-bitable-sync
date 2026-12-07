@@ -21,9 +21,9 @@
 
 国内镜像加速（把 GitHub 链接拼在镜像域名后面即可，`gh-proxy.com` 已实测可用）：
 
-- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.5/WpsBitableSync-Setup-1.0.5.exe`
-- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.5/WpsBitableSync-Setup-1.0.5.exe`
-- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.5/WpsBitableSync-Setup-1.0.5.exe`
+- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.6/WpsBitableSync-Setup-1.0.6.exe`
+- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.6/WpsBitableSync-Setup-1.0.6.exe`
+- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.6/WpsBitableSync-Setup-1.0.6.exe`
 
 > 镜像为第三方加速服务，若失效请直接使用 GitHub Releases 链接。
 
@@ -44,7 +44,7 @@
 ## 使用流程
 
 1. 填写源 Webhook + 令牌 → 点「读取数据表与字段」→ 选择数据表。
-2. 填写目标 Webhook + 令牌 → 设置工作表名称、起始单元格 → 点「读取目标表头」。
+2. 填写目标 Webhook + 令牌 → 点「读取工作表」选择目标工作表（也可直接输入名称）→ 点「读取目标表头」。
 3. 在「列映射」勾选字段，选择或输入目标列字母。
 4. 按需设置「写入前清空旧数据」「每批写入行数」「公式填充列」。
 5. 点「立即同步」，或在「定时任务」里配置自动同步。
@@ -56,6 +56,12 @@
 - 多个配置同时到点：按顺序排队，一次只运行一个，不会并发写入。
 - 同一配置上一次还没跑完：本次触发会跳过，避免重复执行。
 - 修改开关或定时规则后，建议点一次「保存配置」，确保写入配置文件。
+
+### 工作表选择
+
+- 目标表先点「读取工作表」，从下拉里直接选择；留空表示写入当前活动工作表。
+- 目标脚本需要是最新版（支持 `action=list`）；旧脚本重新粘贴一次 `airscript/target_write.js` 即可。
+- 源表选择会同时保存名称和 SheetId；重新打开时只显示 `SheetId=...` 也能正常同步，点「读取数据表与字段」可刷新名称。
 
 ### 起始单元格
 

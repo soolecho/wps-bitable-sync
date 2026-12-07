@@ -268,6 +268,7 @@ def default_app_config() -> dict:
             "webhook": "",
             "token": "",
             "sheet_id": "",
+            "sheet_name": "",
             "view_id": "",
             "page_size": 200,
         },
@@ -469,6 +470,25 @@ class FetchWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class TargetSheetsWorker(QThread):
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, webhook: str, token: str, parent=None) -> None:
+        super().__init__(parent)
+        self.webhook = webhook
+        self.token = token
+
+    def run(self) -> None:
+        try:
+            payload = airscript.call(
+                self.webhook, self.token, {"action": "list"}
+            )
+            self.done.emit(payload)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class TargetColumnsWorker(QThread):
     done = pyqtSignal(object)
     failed = pyqtSignal(str)
@@ -564,11 +584,13 @@ class MainWindow(QMainWindow):
         self.current_profile = DEFAULT_PROFILE
         self._profile_hint = profile_hint
         self.sheets_cache: dict[str, list[str]] = {}
+        self.sheet_names: dict[str, str] = {}
         self.target_columns: list[dict] = []
         self.target_column_names: dict[str, str] = {}
         self.worker: SyncWorker | None = None
         self.fetch_worker: FetchWorker | None = None
         self.target_worker: TargetColumnsWorker | None = None
+        self.target_sheets_worker: TargetSheetsWorker | None = None
         self.scheduler: Scheduler | None = None
         self.profile_schedulers: dict[str, Scheduler] = {}
         self.sync_queue: list[tuple[str, sync.Config, str]] = []
@@ -694,15 +716,22 @@ class MainWindow(QMainWindow):
         self.dst_token = QLineEdit()
         self.dst_token.setEchoMode(QLineEdit.EchoMode.Password)
         self.dst_token.setPlaceholderText("AirScript 脚本令牌")
-        self.dst_sheet = QLineEdit()
-        self.dst_sheet.setPlaceholderText("工作表名称，留空则写入当前活动工作表")
+        self.dst_sheet = QComboBox()
+        self.dst_sheet.setEditable(True)
+        self.dst_sheet.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        if self.dst_sheet.lineEdit():
+            self.dst_sheet.lineEdit().setPlaceholderText(
+                "选择或输入工作表名称，留空=当前活动工作表"
+            )
+        self.btn_read_target_sheets = QPushButton("读取工作表")
+        self.btn_read_target_sheets.clicked.connect(self._read_target_sheets)
         self.btn_read_target = QPushButton("读取目标表头")
         self.btn_read_target.clicked.connect(self._read_target_columns)
         target_sheet_row = QWidget()
         target_sheet_layout = QHBoxLayout(target_sheet_row)
         target_sheet_layout.setContentsMargins(0, 0, 0, 0)
         target_sheet_layout.addWidget(self.dst_sheet, 1)
-        target_sheet_layout.addWidget(self.btn_read_target)
+        target_sheet_layout.addWidget(self.btn_read_target_sheets)
         self.dst_start_cell = QLineEdit()
         self.dst_start_cell.setPlaceholderText("A1")
         self.dst_clear = QCheckBox("写入前清空旧数据")
@@ -720,6 +749,7 @@ class MainWindow(QMainWindow):
         target_form.addRow("Webhook 链接", self.dst_webhook)
         target_form.addRow("脚本令牌", self.dst_token)
         target_form.addRow("工作表名称", target_sheet_row)
+        target_form.addRow("目标表头", self.btn_read_target)
         target_form.addRow("起始单元格", self.dst_start_cell)
         target_form.addRow("", self.dst_clear)
         target_form.addRow("每批写入行数", self.dst_chunk_rows)
@@ -1066,11 +1096,17 @@ class MainWindow(QMainWindow):
         self._loading_config = True
         # 切换配置时清空上一个配置的缓存
         self.sheets_cache = {}
+        self.sheet_names = {}
         self.target_columns = []
         self.target_column_names = {}
         self.sheet_combo.blockSignals(True)
         self.sheet_combo.clear()
         self.sheet_combo.blockSignals(False)
+        self.dst_sheet.blockSignals(True)
+        self.dst_sheet.clear()
+        self.dst_sheet.setCurrentIndex(-1)
+        self.dst_sheet.setEditText("")
+        self.dst_sheet.blockSignals(False)
 
         source = config.get("source") or {}
         self.src_webhook.setText(str(source.get("webhook") or ""))
@@ -1083,13 +1119,20 @@ class MainWindow(QMainWindow):
 
         sheet_id = str(source.get("sheet_id") or "").strip()
         if sheet_id:
-            self.sheet_combo.addItem(sheet_id, sheet_id)
+            sheet_name = str(source.get("sheet_name") or "").strip()
+            self.sheet_names[sheet_id] = sheet_name
+            display = (
+                f"{sheet_name}（SheetId={sheet_id}）"
+                if sheet_name
+                else f"SheetId={sheet_id}"
+            )
+            self.sheet_combo.addItem(display, sheet_id)
             self.sheet_combo.setCurrentIndex(0)
 
         target = config.get("target") or {}
         self.dst_webhook.setText(str(target.get("webhook") or ""))
         self.dst_token.setText(str(target.get("token") or ""))
-        self.dst_sheet.setText(str(target.get("sheet_name") or ""))
+        self.dst_sheet.setCurrentText(str(target.get("sheet_name") or ""))
         self.dst_start_cell.setText(str(target.get("start_cell") or "A1"))
         self.dst_clear.setChecked(bool(target.get("clear", True)))
         try:
@@ -1130,13 +1173,14 @@ class MainWindow(QMainWindow):
                 "webhook": self.src_webhook.text().strip(),
                 "token": self.src_token.text().strip(),
                 "sheet_id": self._current_sheet_id(),
+                "sheet_name": self.sheet_names.get(self._current_sheet_id(), ""),
                 "view_id": self.src_view.text().strip(),
                 "page_size": self.src_page_size.value(),
             },
             "target": {
                 "webhook": self.dst_webhook.text().strip(),
                 "token": self.dst_token.text().strip(),
-                "sheet_name": self.dst_sheet.text().strip(),
+                "sheet_name": self.dst_sheet.currentText().strip(),
                 "start_cell": self.dst_start_cell.text().strip() or "A1",
                 "clear": self.dst_clear.isChecked(),
                 "chunk_rows": self.dst_chunk_rows.value(),
@@ -1504,10 +1548,12 @@ class MainWindow(QMainWindow):
 
         previous = self._current_sheet_id()
         self.sheets_cache = {}
+        self.sheet_names = {}
         self.sheet_combo.blockSignals(True)
         self.sheet_combo.clear()
         for sheet_id, name, fields in normalized:
             self.sheets_cache[sheet_id] = fields
+            self.sheet_names[sheet_id] = name
             self.sheet_combo.addItem(f"{name}（SheetId={sheet_id}）", sheet_id)
         self.sheet_combo.blockSignals(False)
 
@@ -1516,6 +1562,93 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"读取到 {len(normalized)} 个数据表", 4000)
         logging.info("读取到 %d 个数据表", len(normalized))
         self._refresh_mapping(force=True)
+
+    # ---------------- 读取目标工作表 ----------------
+
+    def _read_target_sheets(self) -> None:
+        webhook = self.dst_webhook.text().strip()
+        token = self.dst_token.text().strip()
+        if not webhook or not token:
+            QMessageBox.warning(
+                self, "配置不完整", "请先填写目标 Webhook 链接和脚本令牌"
+            )
+            return
+        if (
+            self.target_sheets_worker is not None
+            and self.target_sheets_worker.isRunning()
+        ):
+            return
+
+        self.btn_read_target_sheets.setEnabled(False)
+        self.btn_read_target_sheets.setText("读取中…")
+        self.statusBar().showMessage("正在读取目标工作表…")
+        self.target_sheets_worker = TargetSheetsWorker(webhook, token, self)
+        self.target_sheets_worker.done.connect(self._on_target_sheets_loaded)
+        self.target_sheets_worker.failed.connect(self._on_target_sheets_failed)
+        self.target_sheets_worker.start()
+
+    def _reset_target_sheets_button(self) -> None:
+        self.btn_read_target_sheets.setEnabled(True)
+        self.btn_read_target_sheets.setText("读取工作表")
+
+    def _on_target_sheets_failed(self, message: str) -> None:
+        self._reset_target_sheets_button()
+        self.statusBar().showMessage("读取目标工作表失败")
+        logging.error("读取目标工作表失败：%s", message)
+        QMessageBox.warning(self, "读取失败", message)
+
+    def _on_target_sheets_loaded(self, payload: Any) -> None:
+        self._reset_target_sheets_button()
+        if isinstance(payload, dict) and payload.get("success") is False:
+            message = str(
+                payload.get("error") or payload.get("message") or "目标脚本执行失败"
+            )
+            logging.warning("读取目标工作表失败：%s", message)
+            QMessageBox.warning(self, "读取失败", message)
+            return
+
+        sheets = payload.get("sheets") if isinstance(payload, dict) else payload
+        if isinstance(sheets, dict):
+            sheets = sheets.get("sheets") or sheets.get("data") or []
+        names: list[str] = []
+        if isinstance(sheets, list):
+            for item in sheets:
+                if isinstance(item, str):
+                    name = item.strip()
+                elif isinstance(item, dict):
+                    name = str(
+                        item.get("name")
+                        or item.get("title")
+                        or item.get("sheetName")
+                        or ""
+                    ).strip()
+                else:
+                    name = ""
+                if name and name not in names:
+                    names.append(name)
+
+        if not names:
+            message = (
+                "没有读取到目标工作表。请确认目标表格已粘贴最新版 "
+                "airscript/target_write.js 并保存（需要支持 action=list）。"
+            )
+            logging.warning(message)
+            QMessageBox.warning(self, "没有工作表", message)
+            return
+
+        current = self.dst_sheet.currentText().strip()
+        self.dst_sheet.blockSignals(True)
+        self.dst_sheet.clear()
+        for name in names:
+            self.dst_sheet.addItem(name)
+        if current:
+            self.dst_sheet.setCurrentText(current)
+        else:
+            self.dst_sheet.setCurrentIndex(-1)
+            self.dst_sheet.setEditText("")
+        self.dst_sheet.blockSignals(False)
+        self.statusBar().showMessage(f"读取到 {len(names)} 个工作表", 4000)
+        logging.info("读取到 %d 个工作表：%s", len(names), "、".join(names))
 
     # ---------------- 读取目标表头 ----------------
 
@@ -1534,7 +1667,7 @@ class MainWindow(QMainWindow):
         self.btn_read_target.setText("读取中…")
         self.statusBar().showMessage("正在读取目标表头…")
         self.target_worker = TargetColumnsWorker(
-            webhook, token, self.dst_sheet.text().strip(), self
+            webhook, token, self.dst_sheet.currentText().strip(), self
         )
         self.target_worker.done.connect(self._on_target_columns_loaded)
         self.target_worker.failed.connect(self._on_target_columns_failed)

@@ -7,6 +7,8 @@
  *   3. WPS 会把 Context 里的 sheet_name 改名成 active_sheet，所以读 argv.thisSheetName。
  *
  * argv 约定：
+ *   { action: "list" }
+ *       -> 返回当前文档的所有工作表名称 [{ name: "Sheet1" }, ...]
  *   { action: "columns", thisSheetName: "Sheet1", headerRow: 1 }
  *       -> 读取表头行，返回 [{ letter: "A", name: "订单号" }, ...]
  *   { action: "write", rows: [[...]], startCell: "A1", thisSheetName: "Sheet1",
@@ -25,9 +27,22 @@ if (typeof Context !== "undefined" && Context.argv) {
   try {
     var argv = Context.argv;
     var action = argv.action || "write";
-    var sheet = getSheet(argv.thisSheetName);
+    var sheet = action === "list" ? null : getSheet(argv.thisSheetName);
 
-    if (action === "columns") {
+    if (action === "list") {
+      var sheetNames = [];
+      var book = Application.ActiveWorkbook;
+      if (book && book.Sheets) {
+        for (var si = 1; si <= book.Sheets.Count; si++) {
+          var item = sheetAt(book, si);
+          var itemName = item && item.Name ? String(item.Name) : "";
+          if (itemName) {
+            sheetNames.push({ name: itemName });
+          }
+        }
+      }
+      output = { success: true, sheets: sheetNames };
+    } else if (action === "columns") {
       var headerRow = parseInt(argv.headerRow, 10);
       if (!headerRow) {
         try {
