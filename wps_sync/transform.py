@@ -76,6 +76,55 @@ def process_value(
     return value
 
 
+def matches_filter(value: Any, rule: dict) -> bool:
+    """判断一个字段值是否满足单条筛选规则。"""
+    text = "" if value is None else str(value)
+    expected = str(rule.get("value") or "")
+    operator = str(rule.get("operator") or "contains")
+    haystack = text.casefold()
+    needle = expected.casefold()
+
+    if operator == "equals":
+        return haystack.strip() == needle.strip()
+    if operator == "not_equals":
+        return haystack.strip() != needle.strip()
+    if operator == "contains":
+        return needle in haystack
+    if operator == "not_contains":
+        return needle not in haystack
+    if operator == "starts_with":
+        return haystack.startswith(needle)
+    if operator == "ends_with":
+        return haystack.endswith(needle)
+    if operator == "is_empty":
+        return not text.strip()
+    if operator == "not_empty":
+        return bool(text.strip())
+    return True
+
+
+def filter_records(records: list, rules: list[dict], match: str = "all") -> list:
+    """按字段条件筛选记录；match=all 为全部满足，any 为任一满足。"""
+    active = [
+        rule
+        for rule in (rules or [])
+        if isinstance(rule, dict) and str(rule.get("field") or "").strip()
+    ]
+    if not active:
+        return records
+
+    result = []
+    for record in records:
+        fields = _field_dict(record)
+        checks = [
+            matches_filter(flatten(fields.get(str(rule["field"]).strip())), rule)
+            for rule in active
+        ]
+        if (any(checks) if match == "any" else all(checks)):
+            result.append(record)
+    return result
+
+
 def records_to_matrix(
     records: list,
     columns: list[tuple[str, str]] | None = None,

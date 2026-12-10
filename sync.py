@@ -50,6 +50,8 @@ class Config:
     target_fill_columns_raw: str = ""
     sanitize_enabled: bool = False
     sanitize_rules: list[dict] = field(default_factory=list)
+    filter_rules: list[dict] = field(default_factory=list)
+    filter_match: str = "all"
 
 
 def _env(name: str, default: str = "") -> str:
@@ -336,8 +338,15 @@ def run_once(cfg: Config, dry_run: bool, dump_path: str | None, max_records: int
     if max_records:
         records = records[:max_records]
 
+    if cfg.filter_rules:
+        before = len(records)
+        records = transform.filter_records(
+            records, cfg.filter_rules, cfg.filter_match
+        )
+        logging.info("筛选后保留 %d/%d 条记录", len(records), before)
+
     if not records:
-        logging.warning("源表没有记录，本次不写入目标表格")
+        logging.warning("没有可写入的记录（源表为空或筛选后为空），本次不写入目标表格")
         return
 
     if dump_path:

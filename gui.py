@@ -285,6 +285,9 @@ def default_app_config() -> dict:
         },
         "include_header": True,
         "mapping": [],
+        "filter_enabled": False,
+        "filter_match": "all",
+        "filters": [],
         "schedule": ScheduleConfig().to_dict(),
     }
 
@@ -575,6 +578,42 @@ def mapping_values(entries: list[dict]) -> tuple[str, str]:
     return ",".join(parts), target_columns
 
 
+FILTER_OPERATORS = [
+    ("contains", "包含"),
+    ("not_contains", "不包含"),
+    ("equals", "等于"),
+    ("not_equals", "不等于"),
+    ("starts_with", "开头是"),
+    ("ends_with", "结尾是"),
+    ("is_empty", "为空"),
+    ("not_empty", "不为空"),
+]
+FILTER_OPERATOR_KEYS = {key for key, _ in FILTER_OPERATORS}
+
+
+def normalize_filter_rules(entries: object) -> list[dict]:
+    result: list[dict] = []
+    if not isinstance(entries, list):
+        return result
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        field_name = str(item.get("field") or "").strip()
+        if not field_name:
+            continue
+        operator = str(item.get("operator") or "contains").strip()
+        if operator not in FILTER_OPERATOR_KEYS:
+            operator = "contains"
+        result.append(
+            {
+                "field": field_name,
+                "operator": operator,
+                "value": str(item.get("value") or ""),
+            }
+        )
+    return result
+
+
 class MainWindow(QMainWindow):
     log_line = pyqtSignal(str)
 
@@ -666,6 +705,7 @@ class MainWindow(QMainWindow):
         tabs = QTabWidget()
         tabs.addTab(self._build_connection_tab(), "连接配置")
         tabs.addTab(self._build_mapping_tab(), "列映射")
+        tabs.addTab(self._build_filter_tab(), "筛选")
         tabs.addTab(self._build_content_tab(), "内容处理")
         tabs.addTab(self._build_schedule_tab(), "定时任务")
         layout.addWidget(tabs, 3)
@@ -808,6 +848,149 @@ class MainWindow(QMainWindow):
         buttons.addWidget(self.header_check)
         outer.addLayout(buttons)
         return page
+
+    def _build_filter_tab(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+
+        hint = QLabel(
+            "在写入前筛选源数据，只影响目标表内容，不会修改源表。"
+            "字段来自「读取数据表与字段」的结果；为空/不为空时忽略值。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #5b6474;")
+        outer.addWidget(hint)
+
+        top = QHBoxLayout()
+        self.filter_enable = QCheckBox("启用源数据筛选（独立开关，随配置保存）")
+        self.filter_enable.toggled.connect(self._update_filter_state)
+        top.addWidget(self.filter_enable)
+        top.addSpacing(16)
+        top.addWidget(QLabel("条件组合"))
+        self.filter_match = QComboBox()
+        self.filter_match.addItem("满足全部条件（AND）", "all")
+        self.filter_match.addItem("满足任一条件（OR）", "any")
+        top.addWidget(self.filter_match)
+        top.addStretch()
+        outer.addLayout(top)
+
+        self.filter_table = QTableWidget(0, 3)
+        self.filter_table.setHorizontalHeaderLabels(["字段", "条件", "值"])
+        self.filter_table.verticalHeader().setVisible(False)
+        self.filter_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        header = self.filter_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        outer.addWidget(self.filter_table, 1)
+
+        buttons = QHBoxLayout()
+        self.btn_add_filter = QPushButton("添加条件")
+        self.btn_add_filter.clicked.connect(lambda: self._add_filter_row())
+        self.btn_del_filter = QPushButton("删除选中")
+        self.btn_del_filter.clicked.connect(self._remove_filter_rows)
+        buttons.addWidget(self.btn_add_filter)
+        buttons.addWidget(self.btn_del_filter)
+        buttons.addStretch()
+        outer.addLayout(buttons)
+        self._update_filter_state(False)
+        return page
+
+    def _filter_fields(self) -> list[str]:
+        return list(self.sheets_cache.get(self._current_sheet_id(), []))
+
+    def _add_filter_row(self, rule: dict | None = None) -> None:
+        rule = rule or {}
+        row = self.filter_table.rowCount()
+        self.filter_table.insertRow(row)
+
+        field_combo = QComboBox()
+        field_combo.setEditable(True)
+        field_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        if field_combo.lineEdit():
+            field_combo.lineEdit().setPlaceholderText("选择或输入源字段")
+        field_combo.addItems(self._filter_fields())
+        field_combo.setCurrentText(str(rule.get("field") or ""))
+        self.filter_table.setCellWidget(row, 0, field_combo)
+
+        operator_combo = QComboBox()
+        for key, label in FILTER_OPERATORS:
+            operator_combo.addItem(label, key)
+        index = operator_combo.findData(str(rule.get("operator") or "contains"))
+        operator_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.filter_table.setCellWidget(row, 1, operator_combo)
+
+        self.filter_table.setItem(
+            row, 2, QTableWidgetItem(str(rule.get("value") or ""))
+        )
+
+    def _remove_filter_rows(self) -> None:
+        rows = sorted(
+            {index.row() for index in self.filter_table.selectedIndexes()},
+            reverse=True,
+        )
+        if not rows and self.filter_table.currentRow() >= 0:
+            rows = [self.filter_table.currentRow()]
+        for row in rows:
+            self.filter_table.removeRow(row)
+
+    def _filter_rules(self) -> list[dict]:
+        rules: list[dict] = []
+        for row in range(self.filter_table.rowCount()):
+            field_combo = self.filter_table.cellWidget(row, 0)
+            operator_combo = self.filter_table.cellWidget(row, 1)
+            field_name = (
+                field_combo.currentText().strip()
+                if isinstance(field_combo, QComboBox)
+                else ""
+            )
+            if not field_name:
+                continue
+            operator = (
+                str(operator_combo.currentData() or "contains")
+                if isinstance(operator_combo, QComboBox)
+                else "contains"
+            )
+            item = self.filter_table.item(row, 2)
+            rules.append(
+                {
+                    "field": field_name,
+                    "operator": operator,
+                    "value": item.text().strip() if item else "",
+                }
+            )
+        return rules
+
+    def _set_filter_rules(self, rules: list[dict]) -> None:
+        self.filter_table.setRowCount(0)
+        for rule in rules:
+            if isinstance(rule, dict):
+                self._add_filter_row(rule)
+
+    def _refresh_filter_fields(self) -> None:
+        fields = self._filter_fields()
+        if not fields:
+            return
+        for row in range(self.filter_table.rowCount()):
+            combo = self.filter_table.cellWidget(row, 0)
+            if not isinstance(combo, QComboBox):
+                continue
+            current = combo.currentText().strip()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(fields)
+            combo.setCurrentText(current)
+            combo.blockSignals(False)
+
+    def _update_filter_state(self, enabled: bool | None = None) -> None:
+        if enabled is None:
+            enabled = self.filter_enable.isChecked()
+        self.filter_table.setEnabled(enabled)
+        self.filter_match.setEnabled(enabled)
+        self.btn_add_filter.setEnabled(enabled)
+        self.btn_del_filter.setEnabled(enabled)
 
     def _build_content_tab(self) -> QWidget:
         page = QWidget()
@@ -1146,6 +1329,14 @@ class MainWindow(QMainWindow):
 
         self.header_check.setChecked(bool(config.get("include_header", True)))
 
+        self.filter_enable.setChecked(bool(config.get("filter_enabled", False)))
+        match_index = self.filter_match.findData(
+            str(config.get("filter_match") or "all")
+        )
+        self.filter_match.setCurrentIndex(match_index if match_index >= 0 else 0)
+        self._set_filter_rules(normalize_filter_rules(config.get("filters")))
+        self._update_filter_state()
+
         self._set_mapping_entries(normalize_mapping_entries(config.get("mapping")))
 
         schedule = ScheduleConfig.from_dict(config.get("schedule") or {})
@@ -1190,6 +1381,9 @@ class MainWindow(QMainWindow):
             },
             "include_header": self.header_check.isChecked(),
             "mapping": self._mapping_entries(),
+            "filter_enabled": self.filter_enable.isChecked(),
+            "filter_match": str(self.filter_match.currentData() or "all"),
+            "filters": self._filter_rules(),
             "schedule": self._collect_schedule().to_dict(),
         }
 
@@ -1248,6 +1442,7 @@ class MainWindow(QMainWindow):
     def _on_sheet_changed(self, *args) -> None:
         if self.sheets_cache:
             self._refresh_mapping()
+            self._refresh_filter_fields()
 
     def _mapping_entries(self) -> list[dict]:
         entries: list[dict] = []
@@ -1562,6 +1757,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"读取到 {len(normalized)} 个数据表", 4000)
         logging.info("读取到 %d 个数据表", len(normalized))
         self._refresh_mapping(force=True)
+        self._refresh_filter_fields()
 
     # ---------------- 读取目标工作表 ----------------
 
@@ -1799,6 +1995,14 @@ class MainWindow(QMainWindow):
             target_fill_columns_raw=str(target.get("fill_columns") or "").strip(),
             sanitize_enabled=bool(target.get("sanitize_enabled", False)),
             sanitize_rules=self._config_sanitize_rules(target),
+            filter_rules=(
+                normalize_filter_rules(data.get("filters"))
+                if bool(data.get("filter_enabled", False))
+                else []
+            ),
+            filter_match=(
+                "any" if str(data.get("filter_match") or "all") == "any" else "all"
+            ),
         )
 
     def _build_sync_config(self) -> sync.Config:

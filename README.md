@@ -7,6 +7,7 @@
 - 源：WPS 多维表格（AirScript 2.0 读取记录）
 - 目标：WPS 智能表格（AirScript 2.0 批量写入，`Range.Value2`）
 - 字段映射：勾选字段、自定义目标列 / 表头、调整顺序
+- 写入前筛选：按源字段设置包含 / 不包含 / 等于 / 不等于 / 开头是 / 结尾是 / 为空 / 不为空，支持 AND / OR 组合
 - 全量同步：按批写入（默认 50 行/批），可勾选写入前清空旧数据
 - 公式列自动填充：写入后把公式列（如 `F`）从第一条数据行向下填充
 - 定时任务：按周几 + 时间点，或时间段内按间隔触发
@@ -21,9 +22,9 @@
 
 国内镜像加速（把 GitHub 链接拼在镜像域名后面即可，`gh-proxy.com` 已实测可用）：
 
-- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.6/WpsBitableSync-Setup-1.0.6.exe`
-- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.6/WpsBitableSync-Setup-1.0.6.exe`
-- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.6/WpsBitableSync-Setup-1.0.6.exe`
+- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.7/WpsBitableSync-Setup-1.0.7.exe`
+- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.7/WpsBitableSync-Setup-1.0.7.exe`
+- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.7/WpsBitableSync-Setup-1.0.7.exe`
 
 > 镜像为第三方加速服务，若失效请直接使用 GitHub Releases 链接。
 
@@ -47,7 +48,8 @@
 2. 填写目标 Webhook + 令牌 → 点「读取工作表」选择目标工作表（也可直接输入名称）→ 点「读取目标表头」。
 3. 在「列映射」勾选字段，选择或输入目标列字母。
 4. 按需设置「写入前清空旧数据」「每批写入行数」「公式填充列」。
-5. 点「立即同步」，或在「定时任务」里配置自动同步。
+5. 需要只同步部分数据时，在「筛选」页启用并添加条件。
+6. 点「立即同步」，或在「定时任务」里配置自动同步。
 
 ### 多配置后台定时
 
@@ -93,6 +95,22 @@
 - 开关和规则都会保存到配置中。
 
 示例：`SN` 原值 `A:123456`，删除字符 `:`、删除开头 1 个字符、添加前缀 `WH-`，写入结果为 `WH-123456`；另一行 `备注` 只删除 `,` 和 `，`。
+
+### 写入前筛选
+
+在「筛选」标签页勾选「启用源数据筛选」，然后逐行添加条件：
+
+| 字段 | 条件 | 值 |
+|---|---|---|
+| 状态 | 不等于 | 已完成 |
+| 客户 | 包含 | 科技 |
+
+- 字段下拉来自「读取数据表与字段」的表头，也可手动输入。
+- 条件支持：包含、不包含、等于、不等于、开头是、结尾是、为空、不为空。
+- 「为空 / 不为空」不需要填值；文本比较默认忽略大小写，`等于 / 不等于` 会忽略首尾空格。
+- 「条件组合」可选满足全部（AND）或满足任一（OR）。
+- 筛选只影响写入目标表的数据，源表不会被修改；筛选后为空时本次不写入。
+- 开关和条件随配置保存；日志会显示「筛选后保留 x/y 条记录」。
 
 ## 本地运行
 
