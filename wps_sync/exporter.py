@@ -16,12 +16,13 @@ import requests
 from wps_sync import transform
 
 _URL_KEYS = (
+    "DownloadUrl",
+    "downloadUrl",
+    "download_url",
     "LinkUrl",
     "linkUrl",
     "link_url",
-    "downloadUrl",
     "downloadURL",
-    "download_url",
     "url",
     "URL",
 )
@@ -33,7 +34,17 @@ _NAME_KEYS = (
     "name",
     "Name",
 )
-_ID_KEYS = ("FileId", "fileId", "file_id", "id")
+_ID_KEYS = (
+    "FileId",
+    "fileId",
+    "FileID",
+    "FileToken",
+    "fileToken",
+    "UploadId",
+    "uploadId",
+    "file_id",
+    "id",
+)
 _MARKER_KEYS = (
     "FileId",
     "FileSize",
@@ -214,12 +225,28 @@ def _download_one(
                         tmp = path.with_name(path.name + ".part")
                 expected = int(response.headers.get("Content-Length") or 0)
                 encoded = bool(response.headers.get("Content-Encoding"))
+                content_type = (
+                    response.headers.get("Content-Type") or ""
+                ).lower()
                 written = 0
+                head = b""
                 with open(tmp, "wb") as handle:
                     for chunk in response.iter_content(64 * 1024):
                         if chunk:
+                            if not head:
+                                head = chunk[:200]
                             handle.write(chunk)
                             written += len(chunk)
+                lowered = head.lstrip().lower()
+                if (
+                    "text/html" in content_type
+                    or lowered.startswith(b"<!doctype")
+                    or lowered.startswith(b"<html")
+                ):
+                    raise OSError(
+                        "链接返回网页而不是文件（可能需要登录或链接已过期）；"
+                        "请重新粘贴最新版 airscript/source_export.js"
+                    )
                 if expected and not encoded and written != expected:
                     raise OSError(f"下载不完整（{written}/{expected} 字节）")
                 tmp.replace(path)

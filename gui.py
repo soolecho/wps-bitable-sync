@@ -579,7 +579,11 @@ class ExportWorker(QThread):
                 source_view_id=self.view_id,
                 source_page_size=self.page_size,
             )
-            records, _ = sync.fetch_records(source)
+            records, _ = sync.fetch_records(
+                source,
+                with_attachment_urls=self.download_attachments,
+                attachment_fields=self.fields,
+            )
             before = len(records)
             if self.filter_rules:
                 records = transform.filter_records(

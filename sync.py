@@ -148,7 +148,11 @@ def list_sheets(cfg: Config) -> None:
     print("\n把上面的 SheetId 填到 .env 的 SOURCE_SHEET_ID")
 
 
-def fetch_records(cfg: Config) -> tuple[list, list[str]]:
+def fetch_records(
+    cfg: Config,
+    with_attachment_urls: bool = False,
+    attachment_fields: list[str] | None = None,
+) -> tuple[list, list[str]]:
     _require(cfg.source_webhook, "SOURCE_WEBHOOK")
     _require(cfg.source_token, "SOURCE_TOKEN")
     if cfg.source_sheet_id in ("", None):
@@ -169,6 +173,10 @@ def fetch_records(cfg: Config) -> tuple[list, list[str]]:
             argv["viewId"] = cfg.source_view_id
         if offset:
             argv["offset"] = offset
+        if with_attachment_urls:
+            argv["withAttachmentUrls"] = True
+            if attachment_fields:
+                argv["attachmentFields"] = list(attachment_fields)
 
         payload = airscript.call(
             cfg.source_webhook, cfg.source_token, argv, timeout=180
@@ -295,6 +303,16 @@ def _fetch_image_data_url(url: str, max_bytes: int = MAX_IMAGE_BYTES) -> tuple[s
             data = b"".join(chunks)
             if not data:
                 return "", "图片内容为空"
+            head = data[:200].lstrip().lower()
+            if (
+                "text/html" in content_type
+                or head.startswith(b"<!doctype")
+                or head.startswith(b"<html")
+            ):
+                return "", (
+                    "链接返回网页而不是图片（可能需要登录或链接已过期）；"
+                    "请重新粘贴最新版 airscript/source_export.js"
+                )
             if not content_type.startswith("image/"):
                 from urllib.parse import urlparse
 
@@ -638,7 +656,16 @@ def preview(matrix: list[list[Any]]) -> None:
 
 
 def run_once(cfg: Config, dry_run: bool, dump_path: str | None, max_records: int | None) -> None:
-    records, field_order = fetch_records(cfg)
+    attachment_fields = None
+    if cfg.attachment_mode == "image":
+        attachment_fields = [
+            source for source, _dest in transform.parse_columns(cfg.columns_raw)
+        ] or None
+    records, field_order = fetch_records(
+        cfg,
+        with_attachment_urls=cfg.attachment_mode == "image",
+        attachment_fields=attachment_fields,
+    )
     if max_records:
         records = records[:max_records]
 

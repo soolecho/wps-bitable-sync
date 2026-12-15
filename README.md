@@ -24,9 +24,9 @@
 
 国内镜像加速（把 GitHub 链接拼在镜像域名后面即可，`gh-proxy.com` 已实测可用）：
 
-- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.0/WpsBitableSync-Setup-1.1.0.exe`
-- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.0/WpsBitableSync-Setup-1.1.0.exe`
-- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.0/WpsBitableSync-Setup-1.1.0.exe`
+- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.1/WpsBitableSync-Setup-1.1.1.exe`
+- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.1/WpsBitableSync-Setup-1.1.1.exe`
+- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.1/WpsBitableSync-Setup-1.1.1.exe`
 
 > 镜像为第三方加速服务，若失效请直接使用 GitHub Releases 链接。
 
@@ -39,7 +39,7 @@
 
 需要两边各建一个 AirScript 2.0 脚本，并分别拿到 Webhook 链接和脚本令牌。
 
-1. **源脚本**：打开源多维表格的 AirScript 编辑器，粘贴 [airscript/source_export.js](airscript/source_export.js) 全部内容并保存，复制 Webhook、生成令牌。
+1. **源脚本**：打开源多维表格的 AirScript 编辑器，粘贴 [airscript/source_export.js](airscript/source_export.js) 全部内容并保存，复制 Webhook、生成令牌。导出/同步图片时需要这个最新版脚本，它会给附件补充可直接下载的直链。
 2. **目标脚本**：打开目标 WPS 智能表格的 AirScript 2.0 编辑器（「文档共享脚本」选择 AirScript 2.0），粘贴 [airscript/target_write.js](airscript/target_write.js) 全部内容并保存，复制 Webhook、生成令牌。
 
 > 脚本令牌有效期约半年，过期后重新生成并更新到软件里。
@@ -94,6 +94,7 @@
 使用图片插入模式时：
 
 - 目标表必须重新粘贴最新版 [airscript/target_write.js](airscript/target_write.js)，旧脚本不支持 `action="images"`。
+- 源表必须重新粘贴最新版 [airscript/source_export.js](airscript/source_export.js)，否则附件只有网页链接，下载会得到登录页。
 - 只插入 `png / jpg / jpeg / gif / bmp / webp`，PDF、Word 等附件仍写文件名。
 - 同一单元格有多张图片时只插入第一张，其余保留文件名；图片插入失败时文件名仍在单元格里。
 - 单张图片超过 8MB 会跳过；请求会按大小自动分批，避免一次提交过大。
@@ -161,6 +162,7 @@
 - Excel 中同一单元格有多张图片时只嵌入第一张，其余在单元格批注里列出。
 - 相同链接只下载一次，多条记录复用同一个本地文件。
 - 如果附件字段没有返回下载链接，日志会提示具体字段，导出文件中会保留附件文件名。
+- 如果日志提示「链接返回网页而不是文件」，说明源脚本还是旧版；重新粘贴最新版 `source_export.js` 后再导出。
 
 > 附件链接通常有时效性，建议导出后尽快保存；链接过期会导致下载失败，但不会影响其他记录的导出。
 
