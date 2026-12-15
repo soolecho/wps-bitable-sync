@@ -11,6 +11,7 @@
 - 全量同步：按批写入（默认 50 行/批），可勾选写入前清空旧数据
 - 附件处理：目标表可选择写入文件名/链接，或把图片直接插入单元格
 - 导出到本地：选择字段导出 CSV 或 Excel，图片可嵌入单元格，附件可下载到本地文件夹
+- 导出 / 同步支持「停止」按钮，停止后不会再继续下载或写入
 - 公式列自动填充：写入后把公式列（如 `F`）从第一条数据行向下填充
 - 定时任务：按周几 + 时间点，或时间段内按间隔触发
 - 多配置后台运行：每个配置独立启用/关闭定时，时间重叠时自动排队执行
@@ -24,9 +25,9 @@
 
 国内镜像加速（把 GitHub 链接拼在镜像域名后面即可，`gh-proxy.com` 已实测可用）：
 
-- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.1/WpsBitableSync-Setup-1.1.1.exe`
-- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.1/WpsBitableSync-Setup-1.1.1.exe`
-- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.1/WpsBitableSync-Setup-1.1.1.exe`
+- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.2/WpsBitableSync-Setup-1.1.2.exe`
+- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.2/WpsBitableSync-Setup-1.1.2.exe`
+- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.2/WpsBitableSync-Setup-1.1.2.exe`
 
 > 镜像为第三方加速服务，若失效请直接使用 GitHub Releases 链接。
 
@@ -91,6 +92,8 @@
 - **写入文件名/链接（默认）**：附件字段按文字写入，不会下载图片。
 - **图片插入目标单元格（实验）**：先写入文件名，再把图片下载并转成 base64，通过目标脚本的 `InsertImage` 插入对应单元格。
 
+> 注意：AirScript 2.0 目前不支持 `Range.InsertImage`，这个能力只在 AirScript 1.0 中可用。目标表是 2.0 脚本时，在线插图会失败并保留文件名；建议使用本地 Excel 导出嵌入图片。
+
 使用图片插入模式时：
 
 - 目标表必须重新粘贴最新版 [airscript/target_write.js](airscript/target_write.js)，旧脚本不支持 `action="images"`。
@@ -100,6 +103,12 @@
 - 单张图片超过 8MB 会跳过；请求会按大小自动分批，避免一次提交过大。
 - 图片插入速度受图片数量和网络影响，建议先用少量数据测试目标表是否支持。
 - 如果旧图片没有被「写入前清空旧数据」清掉，请先手动清空目标列或目标表再同步。
+
+### 停止任务
+
+- 「导出到本地」旁边的「停止」会停止读取、下载和写入；未完成的表格文件会被删除，已下载的附件会保留。
+- 「立即同步」旁边的「停止」会清空排队中的同步任务，并停止当前同步；正在进行的单次网络请求会在返回后停止。
+- 定时任务如果再次到点，仍会按计划触发；不想运行请在配置里关闭「启用定时同步」。
 
 ### 写入前内容处理
 

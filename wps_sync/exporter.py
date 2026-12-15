@@ -7,7 +7,7 @@ import logging
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Callable
 
@@ -103,6 +103,7 @@ def collect_attachments(value: Any) -> tuple[list[dict], int]:
             return
 
         url = _pick(node, _URL_KEYS)
+        url_key = next((key for key in _URL_KEYS if node.get(key)), "")
         name = _pick(node, _NAME_KEYS)
         file_id = _pick(node, _ID_KEYS)
         marked = any(key in node for key in _MARKER_KEYS)
@@ -122,6 +123,7 @@ def collect_attachments(value: Any) -> tuple[list[dict], int]:
                         "url": str(url),
                         "name": str(name or ""),
                         "file_id": str(file_id or ""),
+                        "url_key": str(url_key),
                     }
                 )
             else:
@@ -131,6 +133,7 @@ def collect_attachments(value: Any) -> tuple[list[dict], int]:
                         "url": "",
                         "name": str(name or ""),
                         "file_id": str(file_id or ""),
+                        "url_key": "",
                     }
                 )
             return
@@ -320,11 +323,14 @@ def _write_csv(
     rows: list[list[Any]],
     out_path: Path,
     log: Callable[[str], None],
+    should_stop: Callable[[], bool] | None = None,
 ) -> None:
     with open(file_path, "w", newline="", encoding="utf-8-sig") as handle:
         writer = csv.writer(handle)
         writer.writerow(header)
         for row_index, row in enumerate(rows, 1):
+            if should_stop and row_index % 200 == 0 and should_stop():
+                raise InterruptedError("已停止导出")
             output: list[Any] = []
             for cell in row:
                 if isinstance(cell, dict) and "attachments" in cell:
@@ -342,7 +348,8 @@ def _write_xlsx(
     rows: list[list[Any]],
     out_path: Path,
     log: Callable[[str], None],
-) -> None:
+    should_stop: Callable[[], bool] | None = None,
+) -> int:
     try:
         from openpyxl import Workbook
         from openpyxl.comments import Comment
@@ -367,8 +374,11 @@ def _write_xlsx(
         cell.alignment = Alignment(vertical="center")
     sheet.freeze_panes = "A2"
     image_columns: set[int] = set()
+    embedded = 0
 
     for row_index, row in enumerate(rows, 2):
+        if should_stop and row_index % 200 == 0 and should_stop():
+            raise InterruptedError("已停止导出")
         for col_index, value in enumerate(row, 1):
             cell = sheet.cell(row=row_index, column=col_index)
             if isinstance(value, dict) and "attachments" in value:
@@ -388,6 +398,7 @@ def _write_xlsx(
                             image.width = int(image.width * scale)
                             image.height = int(image.height * scale)
                         sheet.add_image(image, cell.coordinate)
+                        embedded += 1
                         image_columns.add(col_index)
                         letter = get_column_letter(col_index)
                         current_width = sheet.column_dimensions[letter].width or 8.43
@@ -447,7 +458,8 @@ def _write_xlsx(
     except Exception:
         pass
     workbook.save(file_path)
-    log(f"Excel 已保存：{file_path}")
+    log(f"Excel 已保存：{file_path}，嵌入 {embedded} 张图片")
+    return embedded
 
 
 def export_records(
@@ -460,6 +472,7 @@ def export_records(
     download_threads: int = 1,
     file_format: str = "csv",
     log: Callable[[str], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict:
     """导出记录到 CSV 或 Excel；附件下载到同级附件目录。"""
     log = log or logging.info
@@ -483,7 +496,10 @@ def export_records(
     tasks: dict[str, dict] = {}
     total_refs = 0
     missing_url_fields: set[str] = set()
-    for record in records:
+    missing_direct_fields: set[str] = set()
+    for record_index, record in enumerate(records):
+        if should_stop and record_index % 500 == 0 and should_stop():
+            raise InterruptedError("已停止导出")
         values = _record_fields(record)
         row_index = len(plans) + 1
         row: list[Any] = []
@@ -507,6 +523,10 @@ def export_records(
                 url = attachment["url"]
                 if not url:
                     continue
+                if not str(attachment.get("url_key") or "").lower().startswith(
+                    "download"
+                ):
+                    missing_direct_fields.add(field)
                 total_refs += 1
                 if url not in tasks:
                     tasks[url] = {
@@ -538,8 +558,16 @@ def export_records(
 
     if tasks:
         log(f"开始下载 {len(tasks)} 个附件（并发 {workers}）")
+        if missing_direct_fields:
+            log(
+                "以下字段的附件没有 DownloadUrl 直链，仍在使用网页链接："
+                + "、".join(sorted(missing_direct_fields))
+                + "；请重新粘贴最新版 airscript/source_export.js"
+            )
         if workers == 1:
             for index, (url, task) in enumerate(tasks.items(), 1):
+                if should_stop and should_stop():
+                    raise InterruptedError("已停止导出")
                 path, _size, error = _download_one(
                     task["attachment"], attachment_dir, index, used_names, lock
                 )
@@ -553,33 +581,53 @@ def export_records(
                     log(f"已处理 {index}/{len(tasks)} 个附件…")
         else:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {
-                    pool.submit(
+                iterator = iter(enumerate(tasks.items(), 1))
+                pending: dict = {}
+                processed = 0
+
+                def submit_next() -> bool:
+                    try:
+                        index, (url, task) = next(iterator)
+                    except StopIteration:
+                        return False
+                    future = pool.submit(
                         _download_one,
                         task["attachment"],
                         attachment_dir,
                         index,
                         used_names,
                         lock,
-                    ): (url, task)
-                    for index, (url, task) in enumerate(tasks.items(), 1)
-                }
-                processed = 0
-                for future in as_completed(futures):
-                    url, task = futures[future]
-                    try:
-                        path, _size, error = future.result()
-                    except Exception as exc:  # 兜底，避免单个任务中断整批
-                        path, error = None, str(exc)
-                    results[url] = (path, error)
-                    processed += 1
-                    if path is not None:
-                        downloaded += 1
-                    else:
-                        failed += 1
-                        note_failure(task, error)
-                    if processed % 20 == 0:
-                        log(f"已处理 {processed}/{len(tasks)} 个附件…")
+                    )
+                    pending[future] = (url, task)
+                    return True
+
+                for _ in range(min(len(tasks), workers * 2)):
+                    if not submit_next():
+                        break
+
+                while pending:
+                    if should_stop and should_stop():
+                        for future in pending:
+                            future.cancel()
+                        raise InterruptedError("已停止导出")
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        url, task = pending.pop(future)
+                        try:
+                            path, _size, error = future.result()
+                        except Exception as exc:  # 兜底，避免单个任务中断整批
+                            path, error = None, str(exc)
+                        results[url] = (path, error)
+                        processed += 1
+                        if path is not None:
+                            downloaded += 1
+                        else:
+                            failed += 1
+                            note_failure(task, error)
+                        if processed % 20 == 0:
+                            log(f"已处理 {processed}/{len(tasks)} 个附件…")
+                    while len(pending) < workers * 2 and submit_next():
+                        pass
 
     if failed:
         log(f"附件下载完成：成功 {downloaded} 个，失败 {failed} 个")
@@ -615,10 +663,19 @@ def export_records(
             output.append({"attachments": items})
         rendered_rows.append(output)
 
-    if file_format == "xlsx":
-        _write_xlsx(file_path, header, rendered_rows, out_path, log)
-    else:
-        _write_csv(file_path, header, rendered_rows, out_path, log)
+    embedded_images = 0
+    try:
+        if file_format == "xlsx":
+            embedded_images = _write_xlsx(
+                file_path, header, rendered_rows, out_path, log, should_stop
+            )
+        else:
+            _write_csv(
+                file_path, header, rendered_rows, out_path, log, should_stop
+            )
+    except InterruptedError:
+        file_path.unlink(missing_ok=True)
+        raise
 
     if missing_url_fields:
         log(
@@ -635,5 +692,6 @@ def export_records(
         "files": downloaded,
         "reused": max(0, total_refs - len(tasks)),
         "failed": failed,
+        "images_embedded": embedded_images,
         "missing_url_fields": sorted(missing_url_fields),
     }

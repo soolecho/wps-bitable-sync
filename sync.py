@@ -19,7 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -152,6 +152,7 @@ def fetch_records(
     cfg: Config,
     with_attachment_urls: bool = False,
     attachment_fields: list[str] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> tuple[list, list[str]]:
     _require(cfg.source_webhook, "SOURCE_WEBHOOK")
     _require(cfg.source_token, "SOURCE_TOKEN")
@@ -162,8 +163,11 @@ def fetch_records(
     field_order: list[str] = []
     offset = None
     seen_page_starts: set[str] = set()
+    warned_old_script = False
 
     while True:
+        if should_stop and should_stop():
+            raise InterruptedError("已停止读取源数据")
         argv: dict[str, Any] = {
             "action": "pull",
             "sheetId": cfg.source_sheet_id,
@@ -183,6 +187,18 @@ def fetch_records(
         )
         if not isinstance(payload, dict):
             raise SystemExit(f"源脚本返回了无法识别的数据：{type(payload)}")
+        if (
+            with_attachment_urls
+            and not payload.get("attachmentsEnriched")
+            and not warned_old_script
+        ):
+            warned_old_script = True
+            logging.warning(
+                "源脚本没有返回 attachmentsEnriched，可能不是最新版；"
+                "附件会继续使用网页链接。请重新粘贴 airscript/source_export.js"
+            )
+        if should_stop and should_stop():
+            raise InterruptedError("已停止读取源数据")
 
         page = payload.get("records") or []
         next_offset = payload.get("offset")
@@ -456,8 +472,14 @@ def build_image_payloads(
     return _payloads_for_group(fetched, cells_by_url, stats), stats
 
 
-def sync_image_attachments(cfg: Config, records: list) -> None:
+def sync_image_attachments(
+    cfg: Config,
+    records: list,
+    should_stop: Callable[[], bool] | None = None,
+) -> None:
     """分批下载并插入图片，避免一次把所有图片都读进内存。"""
+    if should_stop and should_stop():
+        raise InterruptedError("已停止同步")
     cells_by_url, stats = _collect_image_cells(cfg, records)
     for error in stats["errors"]:
         logging.warning("附件图片：%s", error)
@@ -471,6 +493,8 @@ def sync_image_attachments(cfg: Config, records: list) -> None:
     inserted_total = 0
     insert_failed = 0
     for start in range(0, len(urls), 20):
+        if should_stop and should_stop():
+            raise InterruptedError("已停止同步")
         group = urls[start : start + 20]
         fetched, failed, errors = _fetch_image_group(group)
         stats["failed"] += failed
@@ -478,6 +502,8 @@ def sync_image_attachments(cfg: Config, records: list) -> None:
         stats["errors"].extend(errors)
         group_cells = {url: cells_by_url[url] for url in group}
         for chunk in _payloads_for_group(fetched, group_cells, stats):
+            if should_stop and should_stop():
+                raise InterruptedError("已停止同步")
             inserted, insert_error = push_images(cfg, [chunk])
             inserted_total += inserted
             insert_failed += insert_error
@@ -537,9 +563,15 @@ def push_images(cfg: Config, payloads: list[list[dict]]) -> tuple[int, int]:
     return inserted, failed
 
 
-def push_matrix(cfg: Config, matrix: list[list[Any]]) -> None:
+def push_matrix(
+    cfg: Config,
+    matrix: list[list[Any]],
+    should_stop: Callable[[], bool] | None = None,
+) -> None:
     _require(cfg.target_webhook, "TARGET_WEBHOOK")
     _require(cfg.target_token, "TARGET_TOKEN")
+    if should_stop and should_stop():
+        raise InterruptedError("已停止同步")
 
     # 目标列字母（与数据列一一对应）；为空表示从起始单元格按顺序连续写入
     target_columns = [
@@ -608,6 +640,8 @@ def push_matrix(cfg: Config, matrix: list[list[Any]]) -> None:
             )
 
     for start in range(0, total, cfg.target_chunk_rows):
+        if should_stop and should_stop():
+            raise InterruptedError("已停止同步")
         chunk = matrix[start : start + cfg.target_chunk_rows]
         cell = transform.offset_cell(cfg.target_start_cell, start)
         argv: dict[str, Any] = {
@@ -655,7 +689,13 @@ def preview(matrix: list[list[Any]]) -> None:
         print(" | ".join("" if v is None else str(v) for v in row))
 
 
-def run_once(cfg: Config, dry_run: bool, dump_path: str | None, max_records: int | None) -> None:
+def run_once(
+    cfg: Config,
+    dry_run: bool,
+    dump_path: str | None,
+    max_records: int | None,
+    should_stop: Callable[[], bool] | None = None,
+) -> None:
     attachment_fields = None
     if cfg.attachment_mode == "image":
         attachment_fields = [
@@ -665,6 +705,7 @@ def run_once(cfg: Config, dry_run: bool, dump_path: str | None, max_records: int
         cfg,
         with_attachment_urls=cfg.attachment_mode == "image",
         attachment_fields=attachment_fields,
+        should_stop=should_stop,
     )
     if max_records:
         records = records[:max_records]
@@ -721,10 +762,10 @@ def run_once(cfg: Config, dry_run: bool, dump_path: str | None, max_records: int
         logging.info("dry-run 模式，不写入目标表格")
         return
 
-    push_matrix(cfg, matrix)
+    push_matrix(cfg, matrix, should_stop=should_stop)
 
     if cfg.attachment_mode == "image":
-        sync_image_attachments(cfg, records)
+        sync_image_attachments(cfg, records, should_stop=should_stop)
 
     logging.info("同步完成")
 

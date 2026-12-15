@@ -103,6 +103,7 @@ if (typeof Context !== "undefined" && Context.argv) {
         records: page,
         offset: nextOffset || null,
         fields: start ? [] : readFieldNames(sheetId),
+        attachmentsEnriched: !!argv.withAttachmentUrls,
       };
     }
   } catch (error) {

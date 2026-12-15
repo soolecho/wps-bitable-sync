@@ -15,6 +15,7 @@ import logging
 import re
 import sys
 import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -457,12 +458,26 @@ class SyncWorker(QThread):
         self.reason = reason
         self.ok: bool | None = None
         self.message = ""
+        self.stop_event = threading.Event()
+
+    def stop(self) -> None:
+        self.stop_event.set()
 
     def run(self) -> None:
         try:
-            sync.run_once(self.config, dry_run=False, dump_path=None, max_records=None)
+            sync.run_once(
+                self.config,
+                dry_run=False,
+                dump_path=None,
+                max_records=None,
+                should_stop=self.stop_event.is_set,
+            )
             self.ok = True
             self.message = "同步完成"
+        except InterruptedError:
+            logging.warning("同步已停止")
+            self.ok = False
+            self.message = "已停止同步"
         except (Exception, SystemExit) as exc:
             logging.error("同步失败：%s", exc)
             self.ok = False
@@ -569,6 +584,10 @@ class ExportWorker(QThread):
         self.ok: bool | None = None
         self.message = ""
         self.file_path = ""
+        self.stop_event = threading.Event()
+
+    def stop(self) -> None:
+        self.stop_event.set()
 
     def run(self) -> None:
         try:
@@ -583,6 +602,7 @@ class ExportWorker(QThread):
                 source,
                 with_attachment_urls=self.download_attachments,
                 attachment_fields=self.fields,
+                should_stop=self.stop_event.is_set,
             )
             before = len(records)
             if self.filter_rules:
@@ -604,6 +624,7 @@ class ExportWorker(QThread):
                 include_record_id=self.include_record_id,
                 download_threads=self.download_threads,
                 file_format=self.file_format,
+                should_stop=self.stop_event.is_set,
             )
             self.ok = True
             self.file_path = stats["file_path"]
@@ -612,7 +633,13 @@ class ExportWorker(QThread):
                 message += f"，下载 {stats['files']} 个附件"
                 if stats["failed"]:
                     message += f"，{stats['failed']} 个失败"
+            if stats.get("images_embedded"):
+                message += f"，嵌入 {stats['images_embedded']} 张图片"
             self.message = message
+        except InterruptedError:
+            logging.warning("导出已停止")
+            self.ok = False
+            self.message = "已停止导出"
         except (Exception, SystemExit) as exc:
             logging.error("导出失败：%s", exc)
             self.ok = False
@@ -890,9 +917,10 @@ class MainWindow(QMainWindow):
         )
         self.dst_attachment_mode = QComboBox()
         self.dst_attachment_mode.addItem("写入文件名/链接（默认）", "text")
-        self.dst_attachment_mode.addItem("图片插入目标单元格（实验）", "image")
+        self.dst_attachment_mode.addItem("图片插入目标单元格（仅 AirScript 1.0）", "image")
         self.dst_attachment_mode.setToolTip(
             "图片插入模式会先把图片下载并转成 base64，再写入目标单元格；"
+            "AirScript 2.0 目前不支持 Range.InsertImage，只有 1.0 目标脚本可用；"
             "需要目标表粘贴最新版 target_write.js，图片较大时可能超时"
         )
 
@@ -1042,6 +1070,10 @@ class MainWindow(QMainWindow):
         self.btn_export.setObjectName("primary")
         self.btn_export.clicked.connect(self._start_export)
         buttons.addWidget(self.btn_export)
+        self.btn_stop_export = QPushButton("停止")
+        self.btn_stop_export.setEnabled(False)
+        self.btn_stop_export.clicked.connect(self._stop_export)
+        buttons.addWidget(self.btn_stop_export)
         outer.addLayout(buttons)
         return page
 
@@ -1156,6 +1188,7 @@ class MainWindow(QMainWindow):
         self._save_config(silent=True)
         self.btn_export.setEnabled(False)
         self.btn_export.setText("导出中…")
+        self.btn_stop_export.setEnabled(True)
         self.statusBar().showMessage("正在读取源数据并导出…")
         logging.info(
             "开始导出：数据表「%s」，字段 %d 个，目录 %s",
@@ -1198,6 +1231,9 @@ class MainWindow(QMainWindow):
                 "导出完成",
                 f"{message}\n\n文件：{worker.file_path}",
             )
+        elif message == "已停止导出":
+            logging.warning("导出已停止")
+            self.statusBar().showMessage("导出已停止", 5000)
         else:
             logging.error("导出失败：%s", message)
             self.statusBar().showMessage(f"导出失败：{message}", 8000)
@@ -1206,6 +1242,16 @@ class MainWindow(QMainWindow):
         worker.deleteLater()
         self.btn_export.setEnabled(True)
         self.btn_export.setText("导出到本地")
+        self.btn_stop_export.setEnabled(False)
+
+    def _stop_export(self) -> None:
+        worker = self.export_worker
+        if worker is None:
+            return
+        logging.warning("正在停止导出…")
+        self.statusBar().showMessage("正在停止导出…")
+        self.btn_stop_export.setEnabled(False)
+        worker.stop()
 
     def _build_filter_tab(self) -> QWidget:
         page = QWidget()
@@ -1610,10 +1656,14 @@ class MainWindow(QMainWindow):
         self.btn_sync.clicked.connect(lambda: self._start_sync(auto=False))
         self.btn_clear_log = QPushButton("清空日志")
         self.btn_clear_log.clicked.connect(self._clear_log)
+        self.btn_stop_sync = QPushButton("停止")
+        self.btn_stop_sync.setEnabled(False)
+        self.btn_stop_sync.clicked.connect(self._stop_sync)
 
         buttons.addStretch()
         buttons.addWidget(self.btn_save)
         buttons.addWidget(self.btn_sync)
+        buttons.addWidget(self.btn_stop_sync)
         buttons.addWidget(self.btn_clear_log)
         layout.addLayout(buttons)
 
@@ -2473,6 +2523,7 @@ class MainWindow(QMainWindow):
         name, config, reason = self.sync_queue.pop(0)
         self._active_name = name
         self.btn_sync.setEnabled(False)
+        self.btn_stop_sync.setEnabled(True)
         remaining = len(self.sync_queue)
         self.statusBar().showMessage(
             f"正在同步配置：{name}"
@@ -2499,13 +2550,30 @@ class MainWindow(QMainWindow):
         if ok:
             logging.info("配置「%s」同步完成", name)
             self.statusBar().showMessage(f"配置「{name}」同步完成", 5000)
+        elif message == "已停止同步":
+            logging.warning("配置「%s」同步已停止", name)
+            self.statusBar().showMessage(f"配置「{name}」同步已停止", 5000)
         else:
             logging.error("配置「%s」同步失败：%s", name, message)
             self.statusBar().showMessage(f"配置「{name}」同步失败：{message}", 8000)
         self.worker = None
         worker.deleteLater()
         self._active_name = None
+        self.btn_stop_sync.setEnabled(False)
         self._pump_sync_queue()
+
+    def _stop_sync(self) -> None:
+        if self.sync_queue:
+            logging.warning("已清空 %d 个排队中的同步任务", len(self.sync_queue))
+            self.sync_queue.clear()
+        worker = self.worker
+        if worker is None:
+            self.btn_stop_sync.setEnabled(False)
+            return
+        logging.warning("正在停止同步…")
+        self.statusBar().showMessage("正在停止同步…")
+        self.btn_stop_sync.setEnabled(False)
+        worker.stop()
 
     # ---------------- 调度 ----------------
 
