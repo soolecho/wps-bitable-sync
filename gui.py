@@ -283,6 +283,7 @@ def default_app_config() -> dict:
             "clear": True,
             "chunk_rows": 50,
             "fill_columns": "",
+            "attachment_mode": "text",
             "sanitize_enabled": False,
             "sanitize_rules": [],
         },
@@ -293,6 +294,7 @@ def default_app_config() -> dict:
         "filters": [],
         "export": {
             "directory": "",
+            "format": "csv",
             "download_attachments": True,
             "download_threads": 3,
             "include_record_id": True,
@@ -541,6 +543,7 @@ class ExportWorker(QThread):
         fields: list[str],
         out_dir: str,
         file_stem: str,
+        file_format: str,
         download_attachments: bool,
         download_threads: int,
         include_record_id: bool,
@@ -557,6 +560,7 @@ class ExportWorker(QThread):
         self.fields = fields
         self.out_dir = out_dir
         self.file_stem = file_stem
+        self.file_format = file_format
         self.download_attachments = download_attachments
         self.download_threads = download_threads
         self.include_record_id = include_record_id
@@ -564,7 +568,7 @@ class ExportWorker(QThread):
         self.filter_match = filter_match
         self.ok: bool | None = None
         self.message = ""
-        self.csv_path = ""
+        self.file_path = ""
 
     def run(self) -> None:
         try:
@@ -595,9 +599,10 @@ class ExportWorker(QThread):
                 download_attachments=self.download_attachments,
                 include_record_id=self.include_record_id,
                 download_threads=self.download_threads,
+                file_format=self.file_format,
             )
             self.ok = True
-            self.csv_path = stats["csv_path"]
+            self.file_path = stats["file_path"]
             message = f"已导出 {stats['records']} 条记录"
             if self.download_attachments:
                 message += f"，下载 {stats['files']} 个附件"
@@ -879,6 +884,13 @@ class MainWindow(QMainWindow):
         self.dst_fill_columns.setPlaceholderText(
             "如 F 或 F,G；留空则不填充（公式列不参与数据写入）"
         )
+        self.dst_attachment_mode = QComboBox()
+        self.dst_attachment_mode.addItem("写入文件名/链接（默认）", "text")
+        self.dst_attachment_mode.addItem("图片插入目标单元格（实验）", "image")
+        self.dst_attachment_mode.setToolTip(
+            "图片插入模式会先把图片下载并转成 base64，再写入目标单元格；"
+            "需要目标表粘贴最新版 target_write.js，图片较大时可能超时"
+        )
 
         target_form.addRow("Webhook 链接", self.dst_webhook)
         target_form.addRow("脚本令牌", self.dst_token)
@@ -888,6 +900,7 @@ class MainWindow(QMainWindow):
         target_form.addRow("", self.dst_clear)
         target_form.addRow("每批写入行数", self.dst_chunk_rows)
         target_form.addRow("公式填充列", self.dst_fill_columns)
+        target_form.addRow("附件处理", self.dst_attachment_mode)
 
         outer.addWidget(source_box)
         outer.addWidget(target_box)
@@ -959,7 +972,7 @@ class MainWindow(QMainWindow):
         dir_row = QHBoxLayout()
         dir_row.addWidget(QLabel("导出目录"))
         self.export_dir = QLineEdit()
-        self.export_dir.setPlaceholderText("选择保存 CSV 和附件的文件夹")
+        self.export_dir.setPlaceholderText("选择保存导出文件和附件的文件夹")
         dir_row.addWidget(self.export_dir, 1)
         self.btn_choose_export_dir = QPushButton("选择目录")
         self.btn_choose_export_dir.clicked.connect(self._choose_export_dir)
@@ -967,6 +980,15 @@ class MainWindow(QMainWindow):
         outer.addLayout(dir_row)
 
         options = QHBoxLayout()
+        options.addWidget(QLabel("格式"))
+        self.export_format = QComboBox()
+        self.export_format.addItem("CSV + 附件文件夹", "csv")
+        self.export_format.addItem("Excel（图片嵌入单元格）", "xlsx")
+        self.export_format.setToolTip(
+            "Excel 模式会把 png/jpg 图片嵌入单元格，其他附件保留为文件链接"
+        )
+        options.addWidget(self.export_format)
+        options.addSpacing(12)
         self.export_download = QCheckBox("下载图片/附件到本地")
         self.export_download.setChecked(True)
         self.export_include_id = QCheckBox("包含记录ID列")
@@ -977,10 +999,10 @@ class MainWindow(QMainWindow):
         options.addSpacing(12)
         options.addWidget(QLabel("附件并发"))
         self.export_threads = QSpinBox()
-        self.export_threads.setRange(1, 8)
+        self.export_threads.setRange(1, 32)
         self.export_threads.setValue(3)
         self.export_threads.setToolTip(
-            "同时下载的附件数量；过大可能触发 WPS 限流，建议 3~5"
+            "同时下载的附件数量；过大可能触发 WPS 限流，建议 3~8"
         )
         options.addWidget(self.export_threads)
         options.addSpacing(12)
@@ -1146,6 +1168,7 @@ class MainWindow(QMainWindow):
             fields,
             str(out_dir),
             file_stem,
+            str(self.export_format.currentData() or "csv"),
             self.export_download.isChecked(),
             self.export_threads.value(),
             self.export_include_id.isChecked(),
@@ -1169,7 +1192,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "导出完成",
-                f"{message}\n\n文件：{worker.csv_path}",
+                f"{message}\n\n文件：{worker.file_path}",
             )
         else:
             logging.error("导出失败：%s", message)
@@ -1654,6 +1677,12 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             self.dst_chunk_rows.setValue(50)
         self.dst_fill_columns.setText(str(target.get("fill_columns") or ""))
+        attachment_index = self.dst_attachment_mode.findData(
+            str(target.get("attachment_mode") or "text")
+        )
+        self.dst_attachment_mode.setCurrentIndex(
+            attachment_index if attachment_index >= 0 else 0
+        )
         self.sanitize_enable.setChecked(bool(target.get("sanitize_enabled", False)))
         self._set_sanitize_rules(self._config_sanitize_rules(target))
         self._update_sanitize_state()
@@ -1670,12 +1699,16 @@ class MainWindow(QMainWindow):
 
         export_config = config.get("export") or {}
         self.export_dir.setText(str(export_config.get("directory") or ""))
+        format_index = self.export_format.findData(
+            str(export_config.get("format") or "csv")
+        )
+        self.export_format.setCurrentIndex(format_index if format_index >= 0 else 0)
         self.export_download.setChecked(
             bool(export_config.get("download_attachments", True))
         )
         try:
             self.export_threads.setValue(
-                max(1, min(8, int(export_config.get("download_threads") or 3)))
+                max(1, min(32, int(export_config.get("download_threads") or 3)))
             )
         except (TypeError, ValueError):
             self.export_threads.setValue(3)
@@ -1726,6 +1759,9 @@ class MainWindow(QMainWindow):
                 "clear": self.dst_clear.isChecked(),
                 "chunk_rows": self.dst_chunk_rows.value(),
                 "fill_columns": self.dst_fill_columns.text().strip(),
+                "attachment_mode": str(
+                    self.dst_attachment_mode.currentData() or "text"
+                ),
                 "sanitize_enabled": self.sanitize_enable.isChecked(),
                 "sanitize_rules": self._sanitize_rules(),
             },
@@ -1736,6 +1772,7 @@ class MainWindow(QMainWindow):
             "filters": self._filter_rules(),
             "export": {
                 "directory": self.export_dir.text().strip(),
+                "format": str(self.export_format.currentData() or "csv"),
                 "download_attachments": self.export_download.isChecked(),
                 "download_threads": self.export_threads.value(),
                 "include_record_id": self.export_include_id.isChecked(),
@@ -2358,6 +2395,9 @@ class MainWindow(QMainWindow):
             include_header=bool(data.get("include_header", True)),
             target_columns_raw=target_columns_raw,
             target_fill_columns_raw=str(target.get("fill_columns") or "").strip(),
+            attachment_mode=(
+                "image" if str(target.get("attachment_mode") or "text") == "image" else "text"
+            ),
             sanitize_enabled=bool(target.get("sanitize_enabled", False)),
             sanitize_rules=self._config_sanitize_rules(target),
             filter_rules=(

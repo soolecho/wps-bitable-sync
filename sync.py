@@ -9,15 +9,19 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import logging
 import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import requests
 
 try:
     from dotenv import load_dotenv
@@ -25,7 +29,7 @@ except ImportError:  # 图形界面直接传配置，没装 python-dotenv 也能
     def load_dotenv(*args: Any, **kwargs: Any) -> bool:
         return False
 
-from wps_sync import airscript, transform
+from wps_sync import airscript, exporter, transform
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -52,6 +56,7 @@ class Config:
     sanitize_rules: list[dict] = field(default_factory=list)
     filter_rules: list[dict] = field(default_factory=list)
     filter_match: str = "all"
+    attachment_mode: str = "text"
 
 
 def _env(name: str, default: str = "") -> str:
@@ -120,6 +125,9 @@ def load_config() -> Config:
         target_fill_columns_raw=_env("TARGET_FILL_COLUMNS"),
         sanitize_enabled=_env("SANITIZE_ENABLED", "0") not in ("0", "false", "False"),
         sanitize_rules=_env_sanitize_rules(),
+        attachment_mode=(
+            "image" if _env("TARGET_ATTACHMENT_MODE", "text").lower() == "image" else "text"
+        ),
     )
 
 
@@ -213,6 +221,302 @@ def _parse_fill_columns(raw: str) -> list[str]:
         if text not in letters:
             letters.append(text)
     return letters
+
+
+# --------------------------------------------------------------------------- #
+# 附件图片插入目标单元格
+# --------------------------------------------------------------------------- #
+
+_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
+_IMAGE_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".webp": "image/webp",
+}
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_IMAGE_REQUEST_CHARS = 6 * 1024 * 1024
+
+
+def _column_to_number(letters: str) -> int:
+    value = 0
+    for char in (letters or "").upper():
+        value = value * 26 + (ord(char) - 64)
+    return value
+
+
+def _number_to_column(number: int) -> str:
+    letters = ""
+    while number > 0:
+        number, remainder = divmod(number - 1, 26)
+        letters = chr(65 + remainder) + letters
+    return letters
+
+
+def _looks_like_image(attachment: dict) -> bool:
+    from urllib.parse import urlparse
+
+    url = str(attachment.get("url") or "")
+    suffix = Path(urlparse(url).path).suffix.lower()
+    if not suffix:
+        suffix = Path(str(attachment.get("name") or "")).suffix.lower()
+    return suffix in _IMAGE_SUFFIXES
+
+
+def _fetch_image_data_url(url: str, max_bytes: int = MAX_IMAGE_BYTES) -> tuple[str, str]:
+    """下载图片并转成 dataURL；失败返回 (空字符串, 错误原因)。"""
+    try:
+        with requests.get(
+            url,
+            stream=True,
+            timeout=(15, 120),
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
+                )
+            },
+        ) as response:
+            response.raise_for_status()
+            content_type = (
+                response.headers.get("Content-Type") or ""
+            ).split(";")[0].strip().lower()
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in response.iter_content(64 * 1024):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    return "", f"图片超过 {max_bytes // 1024 // 1024}MB"
+                chunks.append(chunk)
+            data = b"".join(chunks)
+            if not data:
+                return "", "图片内容为空"
+            if not content_type.startswith("image/"):
+                from urllib.parse import urlparse
+
+                suffix = Path(urlparse(url).path).suffix.lower()
+                content_type = _IMAGE_MIME.get(suffix, "")
+            if not content_type:
+                return "", "无法识别图片类型"
+            encoded = base64.b64encode(data).decode("ascii")
+            return f"data:{content_type};base64,{encoded}", ""
+    except Exception as exc:
+        return "", str(exc)
+
+
+def _collect_image_cells(
+    cfg: Config, records: list
+) -> tuple[dict[str, list[str]], dict]:
+    """整理每个图片 URL 要写入的单元格，不下载图片。"""
+    stats: dict[str, Any] = {
+        "cells": 0,
+        "images": 0,
+        "skipped": 0,
+        "failed": 0,
+        "errors": [],
+    }
+    pairs = transform.parse_columns(cfg.columns_raw)
+    if not pairs:
+        stats["errors"].append("没有配置列映射，无法确定图片写入列")
+        return {}, stats
+
+    target_letters = [
+        part.strip().upper()
+        for part in (cfg.target_columns_raw or "").split(",")
+        if part.strip()
+    ]
+    if target_letters and len(target_letters) != len(pairs):
+        stats["errors"].append("目标列数量与字段映射数量不一致")
+        return {}, stats
+
+    start_col, start_row = transform.cell_position(cfg.target_start_cell)
+    start_col_number = _column_to_number(start_col)
+    data_start_row = start_row + (1 if cfg.include_header else 0)
+
+    cells_by_url: dict[str, list[str]] = {}
+    for record_index, record in enumerate(records):
+        if isinstance(record, dict) and isinstance(record.get("fields"), dict):
+            fields = record["fields"]
+        elif isinstance(record, dict):
+            fields = record
+        else:
+            continue
+        row_number = data_start_row + record_index
+        for column_index, (source, _dest) in enumerate(pairs):
+            raw = fields.get(source)
+            if raw is None:
+                continue
+            attachments, _missing = exporter.collect_attachments(raw)
+            images = [
+                item
+                for item in attachments
+                if item.get("url") and _looks_like_image(item)
+            ]
+            if not images:
+                continue
+            if len(images) > 1:
+                stats["skipped"] += len(images) - 1
+            letter = (
+                target_letters[column_index]
+                if target_letters
+                else _number_to_column(start_col_number + column_index)
+            )
+            cells_by_url.setdefault(images[0]["url"], []).append(
+                f"{letter}{row_number}"
+            )
+
+    stats["cells"] = sum(len(cells) for cells in cells_by_url.values())
+    return cells_by_url, stats
+
+
+def _fetch_image_group(urls: list[str]) -> tuple[dict[str, str], int, list[str]]:
+    fetched: dict[str, str] = {}
+    failed = 0
+    errors: list[str] = []
+    with ThreadPoolExecutor(max_workers=min(6, len(urls))) as pool:
+        futures = {pool.submit(_fetch_image_data_url, url): url for url in urls}
+        for future in as_completed(futures):
+            url = futures[future]
+            try:
+                data_url, error = future.result()
+            except Exception as exc:
+                data_url, error = "", str(exc)
+            if data_url:
+                fetched[url] = data_url
+            else:
+                failed += 1
+                if len(errors) < 20:
+                    errors.append(f"{url[:80]}：{error}")
+    return fetched, failed, errors
+
+
+def _payloads_for_group(
+    fetched: dict[str, str],
+    cells_by_url: dict[str, list[str]],
+    stats: dict,
+) -> list[list[dict]]:
+    payloads: list[list[dict]] = []
+    current: list[dict] = []
+    current_chars = 0
+    for url, cells in cells_by_url.items():
+        data_url = fetched.get(url)
+        if not data_url:
+            stats["skipped"] += len(cells)
+            continue
+        if len(data_url) > MAX_IMAGE_REQUEST_CHARS:
+            stats["skipped"] += len(cells)
+            stats["errors"].append(f"单张图片过大，已跳过：{url[:80]}")
+            continue
+        for cell in cells:
+            item_chars = len(data_url) + 50
+            if current and current_chars + item_chars > MAX_IMAGE_REQUEST_CHARS:
+                payloads.append(current)
+                current = []
+                current_chars = 0
+            current.append({"cell": cell, "data": data_url})
+            current_chars += item_chars
+    if current:
+        payloads.append(current)
+    return payloads
+
+
+def build_image_payloads(
+    cfg: Config, records: list
+) -> tuple[list[list[dict]], dict]:
+    """把记录中的图片附件转成目标单元格图片请求，按请求大小分块。"""
+    cells_by_url, stats = _collect_image_cells(cfg, records)
+    if not cells_by_url:
+        return [], stats
+    fetched, failed, errors = _fetch_image_group(list(cells_by_url))
+    stats["failed"] += failed
+    stats["images"] += len(fetched)
+    stats["errors"].extend(errors)
+    return _payloads_for_group(fetched, cells_by_url, stats), stats
+
+
+def sync_image_attachments(cfg: Config, records: list) -> None:
+    """分批下载并插入图片，避免一次把所有图片都读进内存。"""
+    cells_by_url, stats = _collect_image_cells(cfg, records)
+    for error in stats["errors"]:
+        logging.warning("附件图片：%s", error)
+    if not cells_by_url:
+        return
+    logging.info(
+        "附件图片：检测到 %d 个单元格，开始分批下载并插入",
+        stats["cells"],
+    )
+    urls = list(cells_by_url)
+    inserted_total = 0
+    insert_failed = 0
+    for start in range(0, len(urls), 20):
+        group = urls[start : start + 20]
+        fetched, failed, errors = _fetch_image_group(group)
+        stats["failed"] += failed
+        stats["images"] += len(fetched)
+        stats["errors"].extend(errors)
+        group_cells = {url: cells_by_url[url] for url in group}
+        for chunk in _payloads_for_group(fetched, group_cells, stats):
+            inserted, insert_error = push_images(cfg, [chunk])
+            inserted_total += inserted
+            insert_failed += insert_error
+    for error in stats["errors"]:
+        logging.warning("附件图片：%s", error)
+    logging.info(
+        "附件图片完成：插入成功 %d 个，插入失败 %d 个；下载失败 %d 张，跳过 %d 个单元格",
+        inserted_total,
+        insert_failed,
+        stats["failed"],
+        stats["skipped"],
+    )
+
+
+def push_images(cfg: Config, payloads: list[list[dict]]) -> tuple[int, int]:
+    _require(cfg.target_webhook, "TARGET_WEBHOOK")
+    _require(cfg.target_token, "TARGET_TOKEN")
+    context: dict[str, Any] = {}
+    if cfg.target_sheet_name:
+        context["sheet_name"] = cfg.target_sheet_name
+
+    inserted = 0
+    failed = 0
+    for index, chunk in enumerate(payloads, 1):
+        argv: dict[str, Any] = {"action": "images", "images": chunk}
+        if cfg.target_sheet_name:
+            argv["thisSheetName"] = cfg.target_sheet_name
+        result = airscript.call(
+            cfg.target_webhook,
+            cfg.target_token,
+            argv,
+            context=context or None,
+            timeout=180,
+        )
+        if not isinstance(result, dict) or "inserted" not in result:
+            logging.warning(
+                "目标脚本不支持图片插入，请重新粘贴最新版 airscript/target_write.js"
+            )
+            return inserted, failed + len(chunk)
+        inserted += int(result.get("inserted") or 0)
+        failures = result.get("failed") or []
+        failed += len(failures)
+        logging.info(
+            "图片插入第 %d/%d 批：成功 %d 个，失败 %d 个",
+            index,
+            len(payloads),
+            int(result.get("inserted") or 0),
+            len(failures),
+        )
+        for item in failures[:10]:
+            logging.warning(
+                "图片插入失败 %s：%s",
+                item.get("cell"),
+                item.get("error"),
+            )
+    logging.info("图片插入完成：成功 %d 个，失败 %d 个", inserted, failed)
+    return inserted, failed
 
 
 def push_matrix(cfg: Config, matrix: list[list[Any]]) -> None:
@@ -391,6 +695,10 @@ def run_once(cfg: Config, dry_run: bool, dump_path: str | None, max_records: int
         return
 
     push_matrix(cfg, matrix)
+
+    if cfg.attachment_mode == "image":
+        sync_image_attachments(cfg, records)
+
     logging.info("同步完成")
 
 

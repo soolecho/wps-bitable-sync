@@ -263,6 +263,166 @@ def attachment_text(value: Any) -> str:
     )
 
 
+_EMBEDDABLE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
+
+
+def _is_embeddable_image(path: Path | None) -> bool:
+    return bool(
+        path
+        and path.suffix.lower() in _EMBEDDABLE_IMAGE_SUFFIXES
+        and path.exists()
+    )
+
+
+def _cell_text(items: list[dict], out_path: Path) -> str:
+    parts: list[str] = []
+    for item in items:
+        path = item.get("path")
+        if path:
+            parts.append(path.relative_to(out_path).as_posix())
+        elif item.get("url"):
+            parts.append(item["url"])
+        else:
+            parts.append(item.get("name") or "附件")
+    return "；".join(parts)
+
+
+def _write_csv(
+    file_path: Path,
+    header: list[str],
+    rows: list[list[Any]],
+    out_path: Path,
+    log: Callable[[str], None],
+) -> None:
+    with open(file_path, "w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(header)
+        for row_index, row in enumerate(rows, 1):
+            output: list[Any] = []
+            for cell in row:
+                if isinstance(cell, dict) and "attachments" in cell:
+                    output.append(_cell_text(cell["attachments"], out_path))
+                else:
+                    output.append(cell)
+            writer.writerow(output)
+            if row_index % 200 == 0:
+                log(f"已导出 {row_index}/{len(rows)} 条记录…")
+
+
+def _write_xlsx(
+    file_path: Path,
+    header: list[str],
+    rows: list[list[Any]],
+    out_path: Path,
+    log: Callable[[str], None],
+) -> None:
+    try:
+        from openpyxl import Workbook
+        from openpyxl.comments import Comment
+        from openpyxl.drawing.image import Image as XLImage
+        from openpyxl.styles import Alignment, Font
+        from openpyxl.utils import get_column_letter
+    except ImportError as exc:  # 打包时漏了依赖也能给出明确提示
+        raise RuntimeError(
+            "缺少 openpyxl/Pillow，无法导出 Excel；请重新安装最新版软件"
+        ) from exc
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "导出数据"
+    if len(header) > 16384:
+        raise RuntimeError("字段数量超过 Excel 最大列数 16384")
+    if len(rows) + 1 > 1048576:
+        raise RuntimeError("记录数量超过 Excel 最大行数 1048576")
+    sheet.append(header)
+    for cell in sheet[1]:
+        cell.font = Font(bold=True)
+        cell.alignment = Alignment(vertical="center")
+    sheet.freeze_panes = "A2"
+    image_columns: set[int] = set()
+
+    for row_index, row in enumerate(rows, 2):
+        for col_index, value in enumerate(row, 1):
+            cell = sheet.cell(row=row_index, column=col_index)
+            if isinstance(value, dict) and "attachments" in value:
+                items = value["attachments"]
+                images = [item for item in items if _is_embeddable_image(item.get("path"))]
+                if images:
+                    first = images[0]
+                    try:
+                        image = XLImage(str(first["path"]))
+                        max_width, max_height = 120, 90
+                        if image.width and image.height:
+                            scale = min(
+                                1.0,
+                                max_width / image.width,
+                                max_height / image.height,
+                            )
+                            image.width = int(image.width * scale)
+                            image.height = int(image.height * scale)
+                        sheet.add_image(image, cell.coordinate)
+                        image_columns.add(col_index)
+                        letter = get_column_letter(col_index)
+                        current_width = sheet.column_dimensions[letter].width or 8.43
+                        sheet.column_dimensions[letter].width = max(
+                            current_width, (image.width or 80) / 7 + 3
+                        )
+                        current_height = sheet.row_dimensions[row_index].height or 15
+                        sheet.row_dimensions[row_index].height = max(
+                            current_height, (image.height or 60) * 0.75 + 5
+                        )
+                        extra = [
+                            item.get("name")
+                            or (item["path"].name if item.get("path") else "附件")
+                            for item in items[1:]
+                        ]
+                        if extra:
+                            cell.comment = Comment(
+                                "其余附件：\n" + "\n".join(extra), "导出"
+                            )
+                        cell.value = ""
+                        cell.alignment = Alignment(vertical="center", wrap_text=True)
+                        continue
+                    except Exception as exc:
+                        log(f"第 {row_index} 行第 {col_index} 列图片嵌入失败：{exc}")
+
+                names = []
+                for item in items:
+                    path = item.get("path")
+                    names.append(
+                        path.name
+                        if path
+                        else (item.get("name") or item.get("url") or "附件")
+                    )
+                cell.value = "\n".join(names)
+                cell.alignment = Alignment(vertical="center", wrap_text=True)
+                first_path = next(
+                    (item["path"] for item in items if item.get("path")), None
+                )
+                if first_path:
+                    try:
+                        cell.hyperlink = first_path.resolve().as_uri()
+                        cell.font = Font(color="0563C1", underline="single")
+                    except OSError:
+                        pass
+            else:
+                cell.value = "" if value is None else str(value)
+                cell.alignment = Alignment(vertical="center", wrap_text=True)
+
+    for col_index, title in enumerate(header, 1):
+        if col_index in image_columns:
+            continue
+        letter = get_column_letter(col_index)
+        width = sheet.column_dimensions[letter].width or 8.43
+        sheet.column_dimensions[letter].width = max(width, 18)
+    try:
+        sheet.auto_filter.ref = sheet.dimensions
+    except Exception:
+        pass
+    workbook.save(file_path)
+    log(f"Excel 已保存：{file_path}")
+
+
 def export_records(
     records: list,
     fields: list[str],
@@ -271,15 +431,18 @@ def export_records(
     download_attachments: bool = True,
     include_record_id: bool = True,
     download_threads: int = 1,
+    file_format: str = "csv",
     log: Callable[[str], None] | None = None,
 ) -> dict:
-    """导出记录到 CSV；附件下载到 CSV 同级的附件目录。"""
+    """导出记录到 CSV 或 Excel；附件下载到同级附件目录。"""
     log = log or logging.info
+    file_format = "xlsx" if str(file_format).lower() == "xlsx" else "csv"
     out_path = Path(out_dir).expanduser().resolve()
     out_path.mkdir(parents=True, exist_ok=True)
 
     stem = safe_filename(file_stem, "多维表格导出")
-    csv_path = _unique_path(out_path, f"{stem}.csv", set())
+    suffix = ".xlsx" if file_format == "xlsx" else ".csv"
+    file_path = _unique_path(out_path, f"{stem}{suffix}", set())
     attachment_dir = _unique_path(out_path, f"{stem}_附件", set())
     if download_attachments:
         attachment_dir.mkdir(parents=True, exist_ok=True)
@@ -333,7 +496,7 @@ def export_records(
     results: dict[str, tuple[Path | None, str]] = {}
     used_names: set[str] = set()
     lock = threading.Lock()
-    workers = max(1, min(8, int(download_threads or 1)))
+    workers = max(1, min(32, int(download_threads or 1)))
 
     def note_failure(task: dict, error: str) -> None:
         nonlocal failure_logged
@@ -394,32 +557,41 @@ def export_records(
     if failed:
         log(f"附件下载完成：成功 {downloaded} 个，失败 {failed} 个")
 
-    with open(csv_path, "w", newline="", encoding="utf-8-sig") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(header)
-        for row_index, row in enumerate(plans, 1):
-            output: list[Any] = []
-            for cell in row:
-                if not isinstance(cell, list):
-                    output.append(cell)
+    rendered_rows: list[list[Any]] = []
+    for row in plans:
+        output: list[Any] = []
+        for cell in row:
+            if not isinstance(cell, list):
+                output.append(cell)
+                continue
+            items: list[dict] = []
+            for attachment in cell:
+                url = attachment["url"]
+                if not url:
+                    items.append(
+                        {
+                            "path": None,
+                            "name": attachment.get("name") or "附件（无下载链接）",
+                            "url": "",
+                        }
+                    )
                     continue
-                parts: list[str] = []
-                for attachment in cell:
-                    url = attachment["url"]
-                    if not url:
-                        parts.append(
-                            attachment.get("name") or "附件（无下载链接）"
-                        )
-                        continue
-                    path, _error = results.get(url, (None, ""))
-                    if path is None:
-                        parts.append(url)
-                        continue
-                    parts.append(path.relative_to(out_path).as_posix())
-                output.append("；".join(parts))
-            writer.writerow(output)
-            if row_index % 200 == 0:
-                log(f"已导出 {row_index}/{len(plans)} 条记录…")
+                path, _error = results.get(url, (None, ""))
+                items.append(
+                    {
+                        "path": path,
+                        "name": attachment.get("name")
+                        or (path.name if path else ""),
+                        "url": url,
+                    }
+                )
+            output.append({"attachments": items})
+        rendered_rows.append(output)
+
+    if file_format == "xlsx":
+        _write_xlsx(file_path, header, rendered_rows, out_path, log)
+    else:
+        _write_csv(file_path, header, rendered_rows, out_path, log)
 
     if missing_url_fields:
         log(
@@ -429,7 +601,8 @@ def export_records(
         )
 
     return {
-        "csv_path": str(csv_path),
+        "file_path": str(file_path),
+        "file_format": file_format,
         "attachment_dir": str(attachment_dir) if download_attachments else "",
         "records": len(records),
         "files": downloaded,

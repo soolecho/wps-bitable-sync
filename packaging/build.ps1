@@ -37,6 +37,9 @@ $nuitkaArgs = @(
     "--product-version=$Version.0",
     "--include-data-files=airscript/source_export.js=airscript/source_export.js",
     "--include-data-files=airscript/target_write.js=airscript/target_write.js",
+    "--include-package=openpyxl",
+    "--include-package=PIL",
+    "--include-package-data=openpyxl",
     "gui.py"
 )
 python @nuitkaArgs

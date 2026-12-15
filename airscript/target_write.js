@@ -20,6 +20,8 @@
  *   { action: "fill", columns: ["F"], dataStartRow: 2, dataEndRow: 100,
  *     formulas: { F: "=..." }, trimBelow: true }
  *       -> 把公式列从第一条数据行向下填充到最后一条数据行。
+ *   { action: "images", images: [{ cell: "F2", data: "data:image/png;base64,..." }] }
+ *       -> 把图片插入指定单元格，返回 { inserted, failed }。
  */
 var output = { success: false, error: "未通过 HTTP 调用（缺少 Context）" };
 
@@ -134,6 +136,38 @@ if (typeof Context !== "undefined" && Context.argv) {
       }
 
       output = { success: true, filled: filledColumns };
+    } else if (action === "images") {
+      var imageItems = argv.images || [];
+      var insertedImages = 0;
+      var failedImages = [];
+
+      for (var ii = 0; ii < imageItems.length; ii++) {
+        var imageItem = imageItems[ii] || {};
+        var imageCell = String(imageItem.cell || "").replace(/\$/g, "");
+        var imageData = String(imageItem.data || "");
+        if (!imageCell || !imageData) {
+          failedImages.push({
+            cell: imageCell,
+            error: "缺少单元格或图片数据",
+          });
+          continue;
+        }
+        try {
+          sheet.Range(imageCell).InsertImage(imageData);
+          insertedImages++;
+        } catch (imageError) {
+          failedImages.push({
+            cell: imageCell,
+            error: imageError.message,
+          });
+        }
+      }
+
+      output = {
+        success: true,
+        inserted: insertedImages,
+        failed: failedImages,
+      };
     } else {
       var rows = argv.rows || [];
       var startCell = String(argv.startCell || "A1").replace(/\$/g, "");
