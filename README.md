@@ -1,6 +1,6 @@
 # 多维表格同步助手 by 春风予LU
 
-把 WPS / 金山**多维表格**的记录同步到 WPS **智能表格**的桌面工具，支持字段映射、定时同步、公式列自动填充、写入前内容处理（按字段删字符/截取/加前后缀），可打包为带卸载的 Windows 安装包。
+把 WPS / 金山**多维表格**的记录同步到 WPS **智能表格**的桌面工具，支持字段映射、定时同步、公式列自动填充、写入前筛选与内容处理，也可把指定字段和附件导出到本地。
 
 ## 功能
 
@@ -9,6 +9,7 @@
 - 字段映射：勾选字段、自定义目标列 / 表头、调整顺序
 - 写入前筛选：按源字段设置包含 / 不包含 / 等于 / 不等于 / 开头是 / 结尾是 / 为空 / 不为空，支持 AND / OR 组合
 - 全量同步：按批写入（默认 50 行/批），可勾选写入前清空旧数据
+- 导出到本地：选择字段导出 CSV，图片 / 附件可下载到本地附件文件夹
 - 公式列自动填充：写入后把公式列（如 `F`）从第一条数据行向下填充
 - 定时任务：按周几 + 时间点，或时间段内按间隔触发
 - 多配置后台运行：每个配置独立启用/关闭定时，时间重叠时自动排队执行
@@ -22,9 +23,9 @@
 
 国内镜像加速（把 GitHub 链接拼在镜像域名后面即可，`gh-proxy.com` 已实测可用）：
 
-- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.7/WpsBitableSync-Setup-1.0.7.exe`
-- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.7/WpsBitableSync-Setup-1.0.7.exe`
-- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.7/WpsBitableSync-Setup-1.0.7.exe`
+- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.8/WpsBitableSync-Setup-1.0.8.exe`
+- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.8/WpsBitableSync-Setup-1.0.8.exe`
+- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.8/WpsBitableSync-Setup-1.0.8.exe`
 
 > 镜像为第三方加速服务，若失效请直接使用 GitHub Releases 链接。
 
@@ -50,6 +51,7 @@
 4. 按需设置「写入前清空旧数据」「每批写入行数」「公式填充列」。
 5. 需要只同步部分数据时，在「筛选」页启用并添加条件。
 6. 点「立即同步」，或在「定时任务」里配置自动同步。
+7. 需要备份或离线查看时，在「导出本地」页选择字段和目录后导出。
 
 ### 多配置后台定时
 
@@ -111,6 +113,25 @@
 - 「条件组合」可选满足全部（AND）或满足任一（OR）。
 - 筛选只影响写入目标表的数据，源表不会被修改；筛选后为空时本次不写入。
 - 开关和条件随配置保存；日志会显示「筛选后保留 x/y 条记录」。
+
+### 导出到本地
+
+在「导出本地」标签页可以把当前数据表导出到本地，不需要填写目标表配置：
+
+1. 先点「读取数据表与字段」，选择要导出的数据表。
+2. 选择导出目录，勾选需要导出的字段（默认全选）。
+3. 按需勾选「下载图片/附件到本地」「包含记录ID列」「应用「筛选」页条件」。
+4. 点「导出到本地」。
+
+输出内容：
+
+- CSV 文件：`多维表格导出_日期_时间_数据表名.csv`，UTF-8 BOM 编码，Excel 可直接打开。
+- 附件目录：`同名_附件/`，图片和附件按原文件名保存；同名文件会自动加序号。
+- CSV 的附件列写入相对路径，多个附件用 `；` 分隔；下载失败时保留原链接。
+- 相同链接只下载一次，多条记录复用同一个本地文件。
+- 如果附件字段没有返回下载链接，日志会提示具体字段，CSV 中会保留附件文件名。
+
+> 附件链接通常有时效性，建议导出后尽快保存；链接过期会导致下载失败，但不会影响其他记录的导出。
 
 ## 本地运行
 

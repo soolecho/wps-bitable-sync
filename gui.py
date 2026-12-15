@@ -15,7 +15,9 @@ import logging
 import re
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from PyQt6.QtCore import (
@@ -48,6 +50,7 @@ from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -73,7 +76,7 @@ from PyQt6.QtWidgets import (
 )
 
 import sync
-from wps_sync import airscript
+from wps_sync import airscript, exporter, transform
 from wps_sync.scheduler import WEEKDAY_NAMES, ScheduleConfig, Scheduler
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -288,6 +291,13 @@ def default_app_config() -> dict:
         "filter_enabled": False,
         "filter_match": "all",
         "filters": [],
+        "export": {
+            "directory": "",
+            "download_attachments": True,
+            "include_record_id": True,
+            "apply_filter": True,
+            "fields": [],
+        },
         "schedule": ScheduleConfig().to_dict(),
     }
 
@@ -519,6 +529,83 @@ class TargetColumnsWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class ExportWorker(QThread):
+    def __init__(
+        self,
+        webhook: str,
+        token: str,
+        sheet_id: str,
+        view_id: str,
+        page_size: int,
+        fields: list[str],
+        out_dir: str,
+        file_stem: str,
+        download_attachments: bool,
+        include_record_id: bool,
+        filter_rules: list[dict],
+        filter_match: str,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.webhook = webhook
+        self.token = token
+        self.sheet_id = sheet_id
+        self.view_id = view_id
+        self.page_size = page_size
+        self.fields = fields
+        self.out_dir = out_dir
+        self.file_stem = file_stem
+        self.download_attachments = download_attachments
+        self.include_record_id = include_record_id
+        self.filter_rules = filter_rules
+        self.filter_match = filter_match
+        self.ok: bool | None = None
+        self.message = ""
+        self.csv_path = ""
+
+    def run(self) -> None:
+        try:
+            source = SimpleNamespace(
+                source_webhook=self.webhook,
+                source_token=self.token,
+                source_sheet_id=self.sheet_id,
+                source_view_id=self.view_id,
+                source_page_size=self.page_size,
+            )
+            records, _ = sync.fetch_records(source)
+            before = len(records)
+            if self.filter_rules:
+                records = transform.filter_records(
+                    records, self.filter_rules, self.filter_match
+                )
+                logging.info("导出前筛选：保留 %d/%d 条记录", len(records), before)
+            if not records:
+                self.ok = False
+                self.message = "没有可导出的记录（源表为空或筛选后为空）"
+                return
+
+            stats = exporter.export_records(
+                records,
+                self.fields,
+                self.out_dir,
+                self.file_stem,
+                download_attachments=self.download_attachments,
+                include_record_id=self.include_record_id,
+            )
+            self.ok = True
+            self.csv_path = stats["csv_path"]
+            message = f"已导出 {stats['records']} 条记录"
+            if self.download_attachments:
+                message += f"，下载 {stats['files']} 个附件"
+                if stats["failed"]:
+                    message += f"，{stats['failed']} 个失败"
+            self.message = message
+        except (Exception, SystemExit) as exc:
+            logging.error("导出失败：%s", exc)
+            self.ok = False
+            self.message = str(exc)
+
+
 # --------------------------------------------------------------------------- #
 # 主窗口
 # --------------------------------------------------------------------------- #
@@ -630,6 +717,8 @@ class MainWindow(QMainWindow):
         self.fetch_worker: FetchWorker | None = None
         self.target_worker: TargetColumnsWorker | None = None
         self.target_sheets_worker: TargetSheetsWorker | None = None
+        self.export_worker: ExportWorker | None = None
+        self._export_field_selection: set[str] | None = None
         self.scheduler: Scheduler | None = None
         self.profile_schedulers: dict[str, Scheduler] = {}
         self.sync_queue: list[tuple[str, sync.Config, str]] = []
@@ -705,6 +794,7 @@ class MainWindow(QMainWindow):
         tabs = QTabWidget()
         tabs.addTab(self._build_connection_tab(), "连接配置")
         tabs.addTab(self._build_mapping_tab(), "列映射")
+        tabs.addTab(self._build_export_tab(), "导出本地")
         tabs.addTab(self._build_filter_tab(), "筛选")
         tabs.addTab(self._build_content_tab(), "内容处理")
         tabs.addTab(self._build_schedule_tab(), "定时任务")
@@ -848,6 +938,232 @@ class MainWindow(QMainWindow):
         buttons.addWidget(self.header_check)
         outer.addLayout(buttons)
         return page
+
+    def _build_export_tab(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+
+        hint = QLabel(
+            "把当前数据表的记录导出为本地 CSV（Excel 可直接打开），"
+            "并可把图片/附件下载到 CSV 同级的附件文件夹。"
+            "字段来自「读取数据表与字段」的结果。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #5b6474;")
+        outer.addWidget(hint)
+
+        dir_row = QHBoxLayout()
+        dir_row.addWidget(QLabel("导出目录"))
+        self.export_dir = QLineEdit()
+        self.export_dir.setPlaceholderText("选择保存 CSV 和附件的文件夹")
+        dir_row.addWidget(self.export_dir, 1)
+        self.btn_choose_export_dir = QPushButton("选择目录")
+        self.btn_choose_export_dir.clicked.connect(self._choose_export_dir)
+        dir_row.addWidget(self.btn_choose_export_dir)
+        outer.addLayout(dir_row)
+
+        options = QHBoxLayout()
+        self.export_download = QCheckBox("下载图片/附件到本地")
+        self.export_download.setChecked(True)
+        self.export_include_id = QCheckBox("包含记录ID列")
+        self.export_include_id.setChecked(True)
+        self.export_apply_filter = QCheckBox("应用「筛选」页条件")
+        self.export_apply_filter.setChecked(True)
+        options.addWidget(self.export_download)
+        options.addWidget(self.export_include_id)
+        options.addWidget(self.export_apply_filter)
+        options.addStretch()
+        outer.addLayout(options)
+
+        self.export_table = QTableWidget(0, 2)
+        self.export_table.setHorizontalHeaderLabels(["导出", "字段"])
+        self.export_table.verticalHeader().setVisible(False)
+        self.export_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        header = self.export_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        outer.addWidget(self.export_table, 1)
+
+        buttons = QHBoxLayout()
+        self.btn_export_all = QPushButton("全选")
+        self.btn_export_all.clicked.connect(
+            lambda: self._set_all_export_fields(True)
+        )
+        self.btn_export_none = QPushButton("全不选")
+        self.btn_export_none.clicked.connect(
+            lambda: self._set_all_export_fields(False)
+        )
+        buttons.addWidget(self.btn_export_all)
+        buttons.addWidget(self.btn_export_none)
+        buttons.addStretch()
+        self.btn_export = QPushButton("导出到本地")
+        self.btn_export.setObjectName("primary")
+        self.btn_export.clicked.connect(self._start_export)
+        buttons.addWidget(self.btn_export)
+        outer.addLayout(buttons)
+        return page
+
+    def _refresh_export_fields(self, preserve: bool = True) -> None:
+        if preserve and self.export_table.rowCount():
+            self._export_field_selection = set(self._export_fields())
+        self.export_table.setRowCount(0)
+        for field in self._filter_fields():
+            row = self.export_table.rowCount()
+            self.export_table.insertRow(row)
+            check = QTableWidgetItem()
+            check.setFlags(
+                Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
+            )
+            checked = (
+                True
+                if self._export_field_selection is None
+                else field in self._export_field_selection
+            )
+            check.setCheckState(
+                Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+            )
+            self.export_table.setItem(row, 0, check)
+            name_item = QTableWidgetItem(field)
+            name_item.setFlags(
+                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+            )
+            self.export_table.setItem(row, 1, name_item)
+
+    def _set_export_fields(self, names: list[str]) -> None:
+        selected = {str(name) for name in names if str(name).strip()}
+        self._export_field_selection = selected or None
+        self._refresh_export_fields(preserve=False)
+
+    def _export_fields(self) -> list[str]:
+        fields: list[str] = []
+        for row in range(self.export_table.rowCount()):
+            check = self.export_table.item(row, 0)
+            name_item = self.export_table.item(row, 1)
+            if (
+                check is not None
+                and name_item is not None
+                and check.checkState() == Qt.CheckState.Checked
+            ):
+                fields.append(name_item.text())
+        return fields
+
+    def _set_all_export_fields(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for row in range(self.export_table.rowCount()):
+            item = self.export_table.item(row, 0)
+            if item is not None:
+                item.setCheckState(state)
+
+    def _choose_export_dir(self) -> None:
+        start = self.export_dir.text().strip() or str(Path.home())
+        path = QFileDialog.getExistingDirectory(self, "选择导出目录", start)
+        if path:
+            self.export_dir.setText(path)
+
+    def _start_export(self) -> None:
+        if self.export_worker is not None and self.export_worker.isRunning():
+            self.statusBar().showMessage("导出任务正在运行，请稍后", 5000)
+            return
+        if self._active_name or (self.worker is not None and self.worker.isRunning()):
+            logging.warning("同步任务正在运行，暂时不能导出")
+            self.statusBar().showMessage("同步任务正在运行，请稍后再导出", 5000)
+            return
+
+        webhook = self.src_webhook.text().strip()
+        token = self.src_token.text().strip()
+        sheet_id = self._current_sheet_id()
+        missing = []
+        if not webhook:
+            missing.append("源表 Webhook 链接")
+        if not token:
+            missing.append("源表脚本令牌")
+        if not sheet_id:
+            missing.append("源数据表")
+        if missing:
+            QMessageBox.warning(
+                self, "配置不完整", "请先填写：" + "、".join(missing)
+            )
+            return
+
+        fields = self._export_fields()
+        if not fields:
+            QMessageBox.warning(self, "没有字段", "请至少勾选一个要导出的字段")
+            return
+
+        directory = self.export_dir.text().strip()
+        if not directory:
+            QMessageBox.warning(self, "没有目录", "请先选择导出目录")
+            return
+        out_dir = Path(directory).expanduser()
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "目录不可用", f"无法创建目录：{exc}")
+            return
+
+        filter_rules = (
+            self._filter_rules()
+            if self.export_apply_filter.isChecked() and self.filter_enable.isChecked()
+            else []
+        )
+        sheet_name = self.sheet_names.get(sheet_id, "")
+        file_stem = f"多维表格导出_{datetime.now():%Y%m%d_%H%M%S}"
+        if sheet_name:
+            file_stem += f"_{sheet_name}"
+
+        self._save_config(silent=True)
+        self.btn_export.setEnabled(False)
+        self.btn_export.setText("导出中…")
+        self.statusBar().showMessage("正在读取源数据并导出…")
+        logging.info(
+            "开始导出：数据表「%s」，字段 %d 个，目录 %s",
+            sheet_name or sheet_id,
+            len(fields),
+            out_dir,
+        )
+        worker = ExportWorker(
+            webhook,
+            token,
+            sheet_id,
+            self.src_view.text().strip(),
+            self.src_page_size.value(),
+            fields,
+            str(out_dir),
+            file_stem,
+            self.export_download.isChecked(),
+            self.export_include_id.isChecked(),
+            filter_rules,
+            str(self.filter_match.currentData() or "all"),
+            self,
+        )
+        worker.finished.connect(self._on_export_finished)
+        self.export_worker = worker
+        worker.start()
+
+    def _on_export_finished(self) -> None:
+        worker = self.export_worker
+        if worker is None:
+            return
+        ok = bool(worker.ok)
+        message = worker.message or ("导出完成" if ok else "导出失败")
+        if ok:
+            logging.info("导出完成：%s", message)
+            self.statusBar().showMessage(message, 8000)
+            QMessageBox.information(
+                self,
+                "导出完成",
+                f"{message}\n\n文件：{worker.csv_path}",
+            )
+        else:
+            logging.error("导出失败：%s", message)
+            self.statusBar().showMessage(f"导出失败：{message}", 8000)
+            QMessageBox.warning(self, "导出失败", message)
+        self.export_worker = None
+        worker.deleteLater()
+        self.btn_export.setEnabled(True)
+        self.btn_export.setText("导出到本地")
 
     def _build_filter_tab(self) -> QWidget:
         page = QWidget()
@@ -1337,6 +1653,19 @@ class MainWindow(QMainWindow):
         self._set_filter_rules(normalize_filter_rules(config.get("filters")))
         self._update_filter_state()
 
+        export_config = config.get("export") or {}
+        self.export_dir.setText(str(export_config.get("directory") or ""))
+        self.export_download.setChecked(
+            bool(export_config.get("download_attachments", True))
+        )
+        self.export_include_id.setChecked(
+            bool(export_config.get("include_record_id", True))
+        )
+        self.export_apply_filter.setChecked(
+            bool(export_config.get("apply_filter", True))
+        )
+        self._set_export_fields(export_config.get("fields") or [])
+
         self._set_mapping_entries(normalize_mapping_entries(config.get("mapping")))
 
         schedule = ScheduleConfig.from_dict(config.get("schedule") or {})
@@ -1384,6 +1713,17 @@ class MainWindow(QMainWindow):
             "filter_enabled": self.filter_enable.isChecked(),
             "filter_match": str(self.filter_match.currentData() or "all"),
             "filters": self._filter_rules(),
+            "export": {
+                "directory": self.export_dir.text().strip(),
+                "download_attachments": self.export_download.isChecked(),
+                "include_record_id": self.export_include_id.isChecked(),
+                "apply_filter": self.export_apply_filter.isChecked(),
+                "fields": (
+                    self._export_fields()
+                    if self.export_table.rowCount()
+                    else sorted(self._export_field_selection or [])
+                ),
+            },
             "schedule": self._collect_schedule().to_dict(),
         }
 
@@ -1443,6 +1783,8 @@ class MainWindow(QMainWindow):
         if self.sheets_cache:
             self._refresh_mapping()
             self._refresh_filter_fields()
+            self._export_field_selection = None
+            self._refresh_export_fields(preserve=False)
 
     def _mapping_entries(self) -> list[dict]:
         entries: list[dict] = []
@@ -1758,6 +2100,7 @@ class MainWindow(QMainWindow):
         logging.info("读取到 %d 个数据表", len(normalized))
         self._refresh_mapping(force=True)
         self._refresh_filter_fields()
+        self._refresh_export_fields()
 
     # ---------------- 读取目标工作表 ----------------
 
@@ -2009,6 +2352,11 @@ class MainWindow(QMainWindow):
         return self._sync_config_from_dict(self._collect_form())
 
     def _start_sync(self, auto: bool) -> None:
+        if self.export_worker is not None and self.export_worker.isRunning():
+            logging.warning("导出任务正在运行，请稍后再同步")
+            if not auto:
+                self.statusBar().showMessage("导出任务正在运行，请稍后再同步", 5000)
+            return
         if self._active_name or (self.worker is not None and self.worker.isRunning()):
             logging.warning("已有同步任务在运行，请稍后")
             if not auto:
@@ -2451,6 +2799,8 @@ class MainWindow(QMainWindow):
 
         if self.worker is not None and self.worker.isRunning():
             self.worker.wait(5000)
+        if self.export_worker is not None and self.export_worker.isRunning():
+            self.export_worker.wait(5000)
         if self.tray is not None:
             self.tray.hide()
         event.accept()
