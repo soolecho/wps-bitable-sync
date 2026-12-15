@@ -294,6 +294,7 @@ def default_app_config() -> dict:
         "export": {
             "directory": "",
             "download_attachments": True,
+            "download_threads": 3,
             "include_record_id": True,
             "apply_filter": True,
             "fields": [],
@@ -541,6 +542,7 @@ class ExportWorker(QThread):
         out_dir: str,
         file_stem: str,
         download_attachments: bool,
+        download_threads: int,
         include_record_id: bool,
         filter_rules: list[dict],
         filter_match: str,
@@ -556,6 +558,7 @@ class ExportWorker(QThread):
         self.out_dir = out_dir
         self.file_stem = file_stem
         self.download_attachments = download_attachments
+        self.download_threads = download_threads
         self.include_record_id = include_record_id
         self.filter_rules = filter_rules
         self.filter_match = filter_match
@@ -591,6 +594,7 @@ class ExportWorker(QThread):
                 self.file_stem,
                 download_attachments=self.download_attachments,
                 include_record_id=self.include_record_id,
+                download_threads=self.download_threads,
             )
             self.ok = True
             self.csv_path = stats["csv_path"]
@@ -970,6 +974,16 @@ class MainWindow(QMainWindow):
         self.export_apply_filter = QCheckBox("应用「筛选」页条件")
         self.export_apply_filter.setChecked(True)
         options.addWidget(self.export_download)
+        options.addSpacing(12)
+        options.addWidget(QLabel("附件并发"))
+        self.export_threads = QSpinBox()
+        self.export_threads.setRange(1, 8)
+        self.export_threads.setValue(3)
+        self.export_threads.setToolTip(
+            "同时下载的附件数量；过大可能触发 WPS 限流，建议 3~5"
+        )
+        options.addWidget(self.export_threads)
+        options.addSpacing(12)
         options.addWidget(self.export_include_id)
         options.addWidget(self.export_apply_filter)
         options.addStretch()
@@ -1133,6 +1147,7 @@ class MainWindow(QMainWindow):
             str(out_dir),
             file_stem,
             self.export_download.isChecked(),
+            self.export_threads.value(),
             self.export_include_id.isChecked(),
             filter_rules,
             str(self.filter_match.currentData() or "all"),
@@ -1658,6 +1673,12 @@ class MainWindow(QMainWindow):
         self.export_download.setChecked(
             bool(export_config.get("download_attachments", True))
         )
+        try:
+            self.export_threads.setValue(
+                max(1, min(8, int(export_config.get("download_threads") or 3)))
+            )
+        except (TypeError, ValueError):
+            self.export_threads.setValue(3)
         self.export_include_id.setChecked(
             bool(export_config.get("include_record_id", True))
         )
@@ -1716,6 +1737,7 @@ class MainWindow(QMainWindow):
             "export": {
                 "directory": self.export_dir.text().strip(),
                 "download_attachments": self.export_download.isChecked(),
+                "download_threads": self.export_threads.value(),
                 "include_record_id": self.export_include_id.isChecked(),
                 "apply_filter": self.export_apply_filter.isChecked(),
                 "fields": (

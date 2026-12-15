@@ -23,9 +23,9 @@
 
 国内镜像加速（把 GitHub 链接拼在镜像域名后面即可，`gh-proxy.com` 已实测可用）：
 
-- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.8/WpsBitableSync-Setup-1.0.8.exe`
-- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.8/WpsBitableSync-Setup-1.0.8.exe`
-- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.8/WpsBitableSync-Setup-1.0.8.exe`
+- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.9/WpsBitableSync-Setup-1.0.9.exe`
+- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.9/WpsBitableSync-Setup-1.0.9.exe`
+- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.0.9/WpsBitableSync-Setup-1.0.9.exe`
 
 > 镜像为第三方加速服务，若失效请直接使用 GitHub Releases 链接。
 
@@ -120,8 +120,14 @@
 
 1. 先点「读取数据表与字段」，选择要导出的数据表。
 2. 选择导出目录，勾选需要导出的字段（默认全选）。
-3. 按需勾选「下载图片/附件到本地」「包含记录ID列」「应用「筛选」页条件」。
+3. 按需勾选「下载图片/附件到本地」「包含记录ID列」「应用「筛选」页条件」，并设置「附件并发数」。
 4. 点「导出到本地」。
+
+「附件并发数」可选 1~8，默认 3：
+
+- 1 表示逐个下载，最稳定；
+- 3~5 适合附件较多的场景，速度更快；
+- 过大可能触发 WPS 限流，导致部分附件下载失败。
 
 输出内容：
 
@@ -129,6 +135,7 @@
 - 附件目录：`同名_附件/`，图片和附件按原文件名保存；同名文件会自动加序号。
 - CSV 的附件列写入相对路径，多个附件用 `；` 分隔；下载失败时保留原链接。
 - 相同链接只下载一次，多条记录复用同一个本地文件。
+- 下载日志每处理 20 个附件提示一次，可在「附件并发数」调整同时下载数量。
 - 如果附件字段没有返回下载链接，日志会提示具体字段，CSV 中会保留附件文件名。
 
 > 附件链接通常有时效性，建议导出后尽快保存；链接过期会导致下载失败，但不会影响其他记录的导出。

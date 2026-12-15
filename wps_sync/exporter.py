@@ -5,7 +5,9 @@ from __future__ import annotations
 import csv
 import logging
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
 
@@ -162,29 +164,53 @@ def _name_from_response(response: requests.Response, stem: str) -> str:
     return f"{stem}{_CONTENT_TYPE_SUFFIX.get(content_type, '')}"
 
 
+_thread_local = threading.local()
+
+
+def _thread_session() -> requests.Session:
+    """每个下载线程复用自己的连接，避免多线程共用 Session。"""
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        session.headers.update(
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
+                )
+            }
+        )
+        _thread_local.session = session
+    return session
+
+
 def _download_one(
-    session: requests.Session,
     attachment: dict,
     directory: Path,
     index: int,
     used: set[str],
+    lock: threading.Lock,
 ) -> tuple[Path | None, int, str]:
     url = attachment["url"]
     name = safe_filename(
         attachment.get("name") or "", attachment.get("file_id") or f"附件{index}"
     )
-    path = _unique_path(directory, name, used)
+    with lock:
+        path = _unique_path(directory, name, used)
     last_error = ""
     for attempt in range(3):
         tmp = path.with_name(path.name + ".part")
         try:
-            with session.get(url, stream=True, timeout=(15, 120)) as response:
+            with _thread_session().get(
+                url, stream=True, timeout=(15, 120)
+            ) as response:
                 response.raise_for_status()
                 if not path.suffix:
                     new_name = _name_from_response(response, path.stem)
                     if new_name != path.name:
-                        used.discard(path.name.casefold())
-                        path = _unique_path(directory, new_name, used)
+                        with lock:
+                            used.discard(path.name.casefold())
+                            path = _unique_path(directory, new_name, used)
                         tmp = path.with_name(path.name + ".part")
                 expected = int(response.headers.get("Content-Length") or 0)
                 encoded = bool(response.headers.get("Content-Encoding"))
@@ -207,7 +233,8 @@ def _download_one(
                 pass
             if attempt < 2:
                 time.sleep(1.5 * (attempt + 1))
-    used.discard(path.name.casefold())
+    with lock:
+        used.discard(path.name.casefold())
     try:
         if path.exists():
             path.unlink()
@@ -243,6 +270,7 @@ def export_records(
     file_stem: str,
     download_attachments: bool = True,
     include_record_id: bool = True,
+    download_threads: int = 1,
     log: Callable[[str], None] | None = None,
 ) -> dict:
     """导出记录到 CSV；附件下载到 CSV 同级的附件目录。"""
@@ -260,83 +288,142 @@ def export_records(
     if include_record_id and "记录ID" not in header:
         header.insert(0, "记录ID")
 
-    downloaded = 0
-    reused = 0
-    failed = 0
+    # 第一遍：整理每行内容，附件单元格先保留附件列表，并收集去重后的下载任务
+    plans: list[list[Any]] = []
+    tasks: dict[str, dict] = {}
+    total_refs = 0
     missing_url_fields: set[str] = set()
-    cache: dict[str, str] = {}
-    used_names: set[str] = set()
-    session = requests.Session()
-    session.headers.update(
-        {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
+    for record in records:
+        values = _record_fields(record)
+        row_index = len(plans) + 1
+        row: list[Any] = []
+        if include_record_id:
+            row.append(
+                str(record.get("id") or "") if isinstance(record, dict) else ""
             )
-        }
-    )
+        for field in fields:
+            raw = values.get(field)
+            if not download_attachments:
+                row.append(attachment_text(raw))
+                continue
+            attachments, missing = collect_attachments(raw)
+            if missing:
+                missing_url_fields.add(field)
+            if not attachments:
+                row.append(transform.flatten(raw))
+                continue
+            row.append(attachments)
+            for attachment in attachments:
+                url = attachment["url"]
+                if not url:
+                    continue
+                total_refs += 1
+                if url not in tasks:
+                    tasks[url] = {
+                        "attachment": attachment,
+                        "row": row_index,
+                        "field": field,
+                    }
+        plans.append(row)
 
-    try:
-        with open(csv_path, "w", newline="", encoding="utf-8-sig") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(header)
-            for row_index, record in enumerate(records, 1):
-                values = _record_fields(record)
-                row: list[Any] = []
-                if include_record_id:
-                    row.append(
-                        str(record.get("id") or "") if isinstance(record, dict) else ""
-                    )
-                for field in fields:
-                    raw = values.get(field)
-                    if not download_attachments:
-                        row.append(attachment_text(raw))
-                        continue
-                    attachments, missing = collect_attachments(raw)
-                    if missing:
-                        missing_url_fields.add(field)
-                    if not attachments:
-                        row.append(transform.flatten(raw))
-                        continue
+    # 第二遍：按设置的并发数下载附件（相同链接只下载一次）
+    downloaded = 0
+    failed = 0
+    failure_logged = 0
+    results: dict[str, tuple[Path | None, str]] = {}
+    used_names: set[str] = set()
+    lock = threading.Lock()
+    workers = max(1, min(8, int(download_threads or 1)))
 
-                    cells: list[str] = []
-                    for file_index, attachment in enumerate(attachments, 1):
-                        url = attachment["url"]
-                        if not url:
-                            cells.append(
-                                attachment.get("name") or "附件（无下载链接）"
-                            )
-                            continue
-                        if url in cache:
-                            cells.append(cache[url])
-                            reused += 1
-                            continue
-                        path, _size, error = _download_one(
-                            session, attachment, attachment_dir, file_index, used_names
-                        )
-                        if path is None:
-                            failed += 1
-                            cells.append(url)
-                            log(
-                                f"附件下载失败（第 {row_index} 行，字段「{field}」）：{error}"
-                            )
-                            continue
+    def note_failure(task: dict, error: str) -> None:
+        nonlocal failure_logged
+        failure_logged += 1
+        if failure_logged <= 20:
+            log(
+                f"附件下载失败（第 {task['row']} 行，"
+                f"字段「{task['field']}」）：{error}"
+            )
+        elif failure_logged == 21:
+            log("失败提示已超过 20 条，后续失败不再逐条提示，CSV 中会保留原链接")
+
+    if tasks:
+        log(f"开始下载 {len(tasks)} 个附件（并发 {workers}）")
+        if workers == 1:
+            for index, (url, task) in enumerate(tasks.items(), 1):
+                path, _size, error = _download_one(
+                    task["attachment"], attachment_dir, index, used_names, lock
+                )
+                results[url] = (path, error)
+                if path is not None:
+                    downloaded += 1
+                else:
+                    failed += 1
+                    note_failure(task, error)
+                if index % 20 == 0:
+                    log(f"已处理 {index}/{len(tasks)} 个附件…")
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(
+                        _download_one,
+                        task["attachment"],
+                        attachment_dir,
+                        index,
+                        used_names,
+                        lock,
+                    ): (url, task)
+                    for index, (url, task) in enumerate(tasks.items(), 1)
+                }
+                processed = 0
+                for future in as_completed(futures):
+                    url, task = futures[future]
+                    try:
+                        path, _size, error = future.result()
+                    except Exception as exc:  # 兜底，避免单个任务中断整批
+                        path, error = None, str(exc)
+                    results[url] = (path, error)
+                    processed += 1
+                    if path is not None:
                         downloaded += 1
-                        relative = path.relative_to(out_path).as_posix()
-                        cache[url] = relative
-                        cells.append(relative)
-                        if downloaded % 20 == 0:
-                            log(f"已下载 {downloaded} 个附件…")
-                    row.append("；".join(cells))
-                writer.writerow(row)
-                if row_index % 200 == 0:
-                    log(f"已导出 {row_index}/{len(records)} 条记录…")
-    finally:
-        session.close()
+                    else:
+                        failed += 1
+                        note_failure(task, error)
+                    if processed % 20 == 0:
+                        log(f"已处理 {processed}/{len(tasks)} 个附件…")
+
+    if failed:
+        log(f"附件下载完成：成功 {downloaded} 个，失败 {failed} 个")
+
+    with open(csv_path, "w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(header)
+        for row_index, row in enumerate(plans, 1):
+            output: list[Any] = []
+            for cell in row:
+                if not isinstance(cell, list):
+                    output.append(cell)
+                    continue
+                parts: list[str] = []
+                for attachment in cell:
+                    url = attachment["url"]
+                    if not url:
+                        parts.append(
+                            attachment.get("name") or "附件（无下载链接）"
+                        )
+                        continue
+                    path, _error = results.get(url, (None, ""))
+                    if path is None:
+                        parts.append(url)
+                        continue
+                    parts.append(path.relative_to(out_path).as_posix())
+                output.append("；".join(parts))
+            writer.writerow(output)
+            if row_index % 200 == 0:
+                log(f"已导出 {row_index}/{len(plans)} 条记录…")
 
     if missing_url_fields:
         log(
-            "以下字段的附件没有下载链接，已按原值写入："
+            "以下字段的附件没有下载链接，已按文件名写入："
             + "、".join(sorted(missing_url_fields))
             + "。请确认源脚本返回的附件对象包含 LinkUrl/url"
         )
@@ -346,7 +433,7 @@ def export_records(
         "attachment_dir": str(attachment_dir) if download_attachments else "",
         "records": len(records),
         "files": downloaded,
-        "reused": reused,
+        "reused": max(0, total_refs - len(tasks)),
         "failed": failed,
         "missing_url_fields": sorted(missing_url_fields),
     }
