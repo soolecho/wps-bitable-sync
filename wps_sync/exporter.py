@@ -471,6 +471,7 @@ def export_records(
     include_record_id: bool = True,
     download_threads: int = 1,
     file_format: str = "csv",
+    max_attachments: int = 2000,
     log: Callable[[str], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> dict:
@@ -555,6 +556,14 @@ def export_records(
             )
         elif failure_logged == 21:
             log("失败提示已超过 20 条，后续失败不再逐条提示，CSV 中会保留原链接")
+
+    if max_attachments and len(tasks) > max_attachments:
+        log(
+            f"附件共 {len(tasks)} 个，超过下载上限 {max_attachments}；"
+            "本次只写入链接/文件名，不下载附件。"
+            "请调高「附件上限」或按区县/日期分批导出。"
+        )
+        tasks = {}
 
     if tasks:
         log(f"开始下载 {len(tasks)} 个附件（并发 {workers}）")

@@ -298,6 +298,7 @@ def default_app_config() -> dict:
             "format": "csv",
             "download_attachments": True,
             "download_threads": 3,
+            "max_attachments": 2000,
             "include_record_id": True,
             "apply_filter": True,
             "fields": [],
@@ -561,6 +562,7 @@ class ExportWorker(QThread):
         file_format: str,
         download_attachments: bool,
         download_threads: int,
+        max_attachments: int,
         include_record_id: bool,
         filter_rules: list[dict],
         filter_match: str,
@@ -578,6 +580,7 @@ class ExportWorker(QThread):
         self.file_format = file_format
         self.download_attachments = download_attachments
         self.download_threads = download_threads
+        self.max_attachments = max_attachments
         self.include_record_id = include_record_id
         self.filter_rules = filter_rules
         self.filter_match = filter_match
@@ -624,6 +627,7 @@ class ExportWorker(QThread):
                 include_record_id=self.include_record_id,
                 download_threads=self.download_threads,
                 file_format=self.file_format,
+                max_attachments=self.max_attachments,
                 should_stop=self.stop_event.is_set,
             )
             self.ok = True
@@ -1038,6 +1042,17 @@ class MainWindow(QMainWindow):
         )
         options.addWidget(self.export_threads)
         options.addSpacing(12)
+        options.addWidget(QLabel("附件上限"))
+        self.export_max_attachments = QSpinBox()
+        self.export_max_attachments.setRange(0, 100000)
+        self.export_max_attachments.setValue(2000)
+        self.export_max_attachments.setSpecialValueText("不限")
+        self.export_max_attachments.setToolTip(
+            "超过这个数量时只写入链接/文件名，不下载附件；0 表示不限。"
+            "37,000 个附件逐个下载并嵌入 Excel 会非常慢，建议分批导出"
+        )
+        options.addWidget(self.export_max_attachments)
+        options.addSpacing(12)
         options.addWidget(self.export_include_id)
         options.addWidget(self.export_apply_filter)
         options.addStretch()
@@ -1208,6 +1223,7 @@ class MainWindow(QMainWindow):
             str(self.export_format.currentData() or "csv"),
             self.export_download.isChecked(),
             self.export_threads.value(),
+            self.export_max_attachments.value(),
             self.export_include_id.isChecked(),
             filter_rules,
             str(self.filter_match.currentData() or "all"),
@@ -1243,6 +1259,7 @@ class MainWindow(QMainWindow):
         self.btn_export.setEnabled(True)
         self.btn_export.setText("导出到本地")
         self.btn_stop_export.setEnabled(False)
+        self._pump_sync_queue()
 
     def _stop_export(self) -> None:
         worker = self.export_worker
@@ -1766,6 +1783,12 @@ class MainWindow(QMainWindow):
             )
         except (TypeError, ValueError):
             self.export_threads.setValue(3)
+        try:
+            self.export_max_attachments.setValue(
+                max(0, min(100000, int(export_config.get("max_attachments", 2000))))
+            )
+        except (TypeError, ValueError):
+            self.export_max_attachments.setValue(2000)
         self.export_include_id.setChecked(
             bool(export_config.get("include_record_id", True))
         )
@@ -1829,6 +1852,7 @@ class MainWindow(QMainWindow):
                 "format": str(self.export_format.currentData() or "csv"),
                 "download_attachments": self.export_download.isChecked(),
                 "download_threads": self.export_threads.value(),
+                "max_attachments": self.export_max_attachments.value(),
                 "include_record_id": self.export_include_id.isChecked(),
                 "apply_filter": self.export_apply_filter.isChecked(),
                 "fields": (
@@ -2514,6 +2538,9 @@ class MainWindow(QMainWindow):
 
     def _pump_sync_queue(self) -> None:
         if self.worker is not None and self.worker.isRunning():
+            return
+        if self.export_worker is not None and self.export_worker.isRunning():
+            self.statusBar().showMessage("导出任务运行中，同步任务等待…")
             return
         if not self.sync_queue:
             self._active_name = None

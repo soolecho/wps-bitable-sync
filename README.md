@@ -25,9 +25,9 @@
 
 国内镜像加速（把 GitHub 链接拼在镜像域名后面即可，`gh-proxy.com` 已实测可用）：
 
-- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.2/WpsBitableSync-Setup-1.1.2.exe`
-- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.2/WpsBitableSync-Setup-1.1.2.exe`
-- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.2/WpsBitableSync-Setup-1.1.2.exe`
+- `https://gh-proxy.com/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.3/WpsBitableSync-Setup-1.1.3.exe`
+- `https://ghproxy.net/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.3/WpsBitableSync-Setup-1.1.3.exe`
+- `https://ghfast.top/https://github.com/soolecho/wps-bitable-sync/releases/download/v1.1.3/WpsBitableSync-Setup-1.1.3.exe`
 
 > 镜像为第三方加速服务，若失效请直接使用 GitHub Releases 链接。
 
@@ -104,6 +104,25 @@
 - 图片插入速度受图片数量和网络影响，建议先用少量数据测试目标表是否支持。
 - 如果旧图片没有被「写入前清空旧数据」清掉，请先手动清空目标列或目标表再同步。
 
+### 附件太多怎么办
+
+如果一张表有几万个附件，不建议在本工具里逐个下载再嵌入 Excel：37,000 张图片会生成数 GB 的文件，打开和保存都会非常慢。
+
+优先用 WPS 自带的批量导出：
+
+1. 打开多维表格的数据表视图。
+2. 点右上角「…」→「导出数据」。
+3. 选择「压缩包」或「批量导出附件」。
+4. 可以先用视图筛选区县、日期等条件，再导出当前视图。
+
+WPS 的批量导出在服务端完成，比逐个请求快很多；导出的 ZIP 里通常按记录分文件夹存放图片和附件。
+
+本工具适合：
+
+- 只需要表格数据，不下载附件；
+- 需要把图片嵌入 Excel，且附件数量在几百到两千以内；
+- 按区县/日期筛选后分批导出。
+
 ### 停止任务
 
 - 「导出到本地」旁边的「停止」会停止读取、下载和写入；未完成的表格文件会被删除，已下载的附件会保留。
@@ -154,6 +173,9 @@
 
 - **CSV + 附件文件夹**：兼容性最好，附件按相对路径写入 CSV。
 - **Excel（图片嵌入单元格）**：生成 `.xlsx`，png/jpg 图片嵌入单元格，其他附件写成文件名并带本地文件链接。
+
+- 「附件上限」默认 2000，超过后只写链接/文件名，不下载附件，0 表示不限。
+- 导出和同步不会同时运行：导出期间到点的同步会排队，导出结束后再执行。
 
 「附件并发数」可选 1~32，默认 3：
 
